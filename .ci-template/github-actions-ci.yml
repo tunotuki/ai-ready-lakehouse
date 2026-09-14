@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-and-eval:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Generate seed data
+        run: python scripts/generate_seed_data.py
+
+      - name: Build image
+        run: docker compose build
+
+      - name: Run dbt pipeline (seed -> bronze -> silver -> gold + tests)
+        run: docker compose run --rm dbt
+
+      - name: Run evals
+        run: docker compose run --rm shell python -m evals.run --json
+
+      - name: Upload eval results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: eval-results
+          path: evals/last_run.json

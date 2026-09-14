@@ -1,0 +1,14 @@
+# データ変換
+dbt-core==1.9.4
+dbt-duckdb==1.9.4
+duckdb==1.4.1
+
+# MCP サーバー
+mcp==1.19.0
+
+# SQL 構文解析（ガードレール層3）
+sqlglot==27.28.0
+
+# ユーティリティ
+pyyaml==6.0.3
+tabulate==0.9.0

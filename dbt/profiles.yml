@@ -1,0 +1,17 @@
+ai_ready_lakehouse:
+  target: dev
+  outputs:
+    dev:
+      type: duckdb
+      path: /workspace/warehouse/dev.duckdb
+      threads: 4
+      extensions:
+        - httpfs
+        - parquet
+    prod:
+      type: duckdb
+      path: /workspace/warehouse/prod.duckdb
+      threads: 4
+      extensions:
+        - httpfs
+        - parquet

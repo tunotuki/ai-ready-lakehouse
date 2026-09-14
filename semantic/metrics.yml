@@ -1,0 +1,216 @@
+# ============================================================================
+# 意味層（セマンティックレイヤー）定義
+#
+# 設計方針（00-ARCHITECTURE-DESIGN.md §5 に準拠）:
+#   - メトリクス化の基準: 「その数字が経営会議やレポートに出るか」
+#   - 同義語を放置しない。「売上」が複数の意味を持つなら両方定義して名前で区別
+#   - フィルタ条件を定義に埋め込む（利用者に判断させない）
+#   - この YAML の変更は PR レビュー必須 = マージされた定義が組織の正解
+#
+# 注: dbt MetricFlow のクエリ実行は有償プランが必要なため、
+#     ここでは同じ思想を軽量実装した独自スキーマを使う。
+#     決定論的にSQLを生成する（LLMにSQLを書かせない）という本質は同じ。
+# ============================================================================
+
+version: 1
+
+# ---------------------------------------------------------------------------
+# データソース: メトリクスが乗る土台のテーブル
+# ---------------------------------------------------------------------------
+sources:
+
+  orders:
+    table: main_gold.fct_orders
+    description: "注文ファクト。grain = 1注文。"
+    primary_key: order_id
+    time_column: order_date
+    joins:
+      customers:
+        table: main_gold.dim_customers
+        condition: "orders.customer_id = customers.customer_id"
+        type: left
+
+  order_items:
+    table: main_gold.fct_order_items
+    description: "注文明細ファクト。grain = 1注文の1商品。"
+    primary_key: order_item_id
+    time_column: order_date
+    joins:
+      products:
+        table: main_gold.dim_products
+        condition: "order_items.product_id = products.product_id"
+        type: left
+
+# ---------------------------------------------------------------------------
+# ディメンション: メトリクスを切る軸
+# ---------------------------------------------------------------------------
+dimensions:
+
+  - name: order_date
+    source: orders
+    expr: "orders.order_date"
+    type: time
+    description: "注文日。日次で切る場合の基準。"
+
+  - name: order_month
+    source: orders
+    expr: "date_trunc('month', orders.order_date)"
+    type: time
+    description: "注文月（月初日で表現）。月次集計の基準。"
+
+  - name: order_year
+    source: orders
+    expr: "date_trunc('year', orders.order_date)"
+    type: time
+    description: "注文年（年初日で表現）。"
+
+  - name: channel
+    source: orders
+    expr: "orders.channel"
+    type: categorical
+    description: "注文経路。web / mobile_app / phone のいずれか。"
+
+  - name: status
+    source: orders
+    expr: "orders.status"
+    type: categorical
+    description: "注文状態。pending / confirmed / shipped / delivered / cancelled。"
+
+  - name: prefecture
+    source: orders
+    expr: "customers.prefecture"
+    type: categorical
+    requires_join: customers
+    description: "顧客の居住都道府県。"
+
+  - name: product_category
+    source: order_items
+    expr: "products.category"
+    type: categorical
+    requires_join: products
+    description: "商品カテゴリ。electronics / books / apparel / food / furniture。"
+
+  - name: item_order_month
+    source: order_items
+    expr: "date_trunc('month', order_items.order_date)"
+    type: time
+    description: "注文月（明細ベース）。商品カテゴリ別の月次集計に使う。"
+
+# ---------------------------------------------------------------------------
+# メトリクス: 組織として合意された指標の定義
+# ---------------------------------------------------------------------------
+metrics:
+
+  - name: revenue
+    label: "売上高"
+    source: orders
+    description: >
+      確定注文の合計金額（税込・送料込）。キャンセル注文は除外。
+      返品分は控除しない。返品控除後が必要な場合は net_revenue を使うこと。
+      経理部の月次売上と一致する定義。
+    expr: "sum(orders.total_amount_jpy)"
+    filters:
+      - "orders.is_cancelled = false"
+    unit: "JPY"
+    owner: "finance-team"
+
+  - name: net_revenue
+    label: "純売上高"
+    source: orders
+    description: >
+      revenue から返品額を差し引いた金額。IR資料・決算説明で使う定義。
+      経理部の月次売上（revenue）とは一致しないので注意。
+    expr: "sum(orders.total_amount_jpy - orders.returned_amount_jpy)"
+    filters:
+      - "orders.is_cancelled = false"
+    unit: "JPY"
+    owner: "finance-team"
+
+  - name: order_count
+    label: "注文件数"
+    source: orders
+    description: >
+      キャンセルを除く注文の件数。1注文 = 1件（明細数ではない）。
+    expr: "count(distinct orders.order_id)"
+    filters:
+      - "orders.is_cancelled = false"
+    unit: "件"
+    owner: "data-team"
+
+  - name: cancelled_order_count
+    label: "キャンセル件数"
+    source: orders
+    description: "キャンセルされた注文の件数。"
+    expr: "count(distinct orders.order_id)"
+    filters:
+      - "orders.is_cancelled = true"
+    unit: "件"
+    owner: "data-team"
+
+  - name: cancellation_rate
+    label: "キャンセル率"
+    source: orders
+    description: >
+      全注文に占めるキャンセルの割合（%）。
+      分母は キャンセルを含む全注文（テスト注文は除外済み）。
+    expr: "100.0 * count(distinct case when orders.is_cancelled then orders.order_id end) / nullif(count(distinct orders.order_id), 0)"
+    filters: []
+    unit: "%"
+    owner: "data-team"
+
+  - name: average_order_value
+    label: "平均注文単価"
+    source: orders
+    description: >
+      キャンセルを除く注文1件あたりの平均金額（税込・送料込）。
+      AOV（Average Order Value）と呼ばれる指標。
+    expr: "sum(orders.total_amount_jpy) / nullif(count(distinct orders.order_id), 0)"
+    filters:
+      - "orders.is_cancelled = false"
+    unit: "JPY"
+    owner: "data-team"
+
+  - name: unique_customer_count
+    label: "購入顧客数"
+    source: orders
+    description: >
+      キャンセルを除く注文を行った顧客のユニーク数。
+      「アクティブ顧客数」とは異なる（退会済みでも購入実績があれば含まれる）。
+    expr: "count(distinct orders.customer_id)"
+    filters:
+      - "orders.is_cancelled = false"
+    unit: "人"
+    owner: "data-team"
+
+  - name: returned_amount
+    label: "返品額"
+    source: orders
+    description: "返品された金額の合計（日本円）。"
+    expr: "sum(orders.returned_amount_jpy)"
+    filters:
+      - "orders.is_cancelled = false"
+    unit: "JPY"
+    owner: "finance-team"
+
+  - name: item_revenue
+    label: "商品別売上高"
+    source: order_items
+    description: >
+      商品明細ベースの売上（値引き・送料を含まない商品代金の合計）。
+      注文ベースの revenue とは一致しない（値引きと送料の扱いが異なるため）。
+      商品カテゴリ別・商品別の分析にはこちらを使うこと。
+    expr: "sum(order_items.line_amount_jpy)"
+    filters:
+      - "order_items.is_cancelled = false"
+    unit: "JPY"
+    owner: "data-team"
+
+  - name: item_quantity
+    label: "販売個数"
+    source: order_items
+    description: "販売された商品の合計個数（キャンセル除く）。"
+    expr: "sum(order_items.quantity)"
+    filters:
+      - "order_items.is_cancelled = false"
+    unit: "個"
+    owner: "data-team"

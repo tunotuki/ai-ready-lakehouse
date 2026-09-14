@@ -1,0 +1,29 @@
+# dbt
+dbt/target/
+dbt/dbt_packages/
+dbt/logs/
+dbt/.user.yml
+
+# warehouse (生成物)
+warehouse/*.duckdb
+warehouse/*.duckdb.wal
+warehouse/audit.jsonl
+
+# seeds (生成物)
+dbt/seeds/*.csv
+
+# eval 実行結果
+evals/last_run.json
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# build ログ
+build.log
+
+# OS
+.DS_Store
+Thumbs.db

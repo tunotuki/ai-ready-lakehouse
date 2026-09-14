@@ -1,0 +1,61 @@
+services:
+  dbt:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    image: ai-ready-lakehouse:latest
+    working_dir: /workspace/dbt
+    volumes:
+      - ./dbt:/workspace/dbt
+      - ./semantic:/workspace/semantic
+      - ./warehouse:/workspace/warehouse
+      - ./scripts:/workspace/scripts
+    environment:
+      DBT_PROFILES_DIR: /workspace/dbt
+    command: ["bash", "-lc", "dbt build --target dev"]
+
+  mcp:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    image: ai-ready-lakehouse:latest
+    working_dir: /workspace
+    volumes:
+      - ./agent:/workspace/agent
+      - ./dbt:/workspace/dbt
+      - ./semantic:/workspace/semantic
+      - ./warehouse:/workspace/warehouse
+      - ./evals:/workspace/evals
+    environment:
+      WAREHOUSE_PATH: /workspace/warehouse/dev.duckdb
+      DBT_MANIFEST_PATH: /workspace/dbt/target/manifest.json
+      SEMANTIC_MODEL_PATH: /workspace/semantic/metrics.yml
+      MAX_ROWS: "1000"
+      QUERY_TIMEOUT_SECONDS: "30"
+      AUDIT_LOG_PATH: /workspace/warehouse/audit.jsonl
+    stdin_open: true
+    tty: true
+    command: ["python", "-m", "agent.server"]
+
+  shell:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    image: ai-ready-lakehouse:latest
+    working_dir: /workspace
+    volumes:
+      - ./dbt:/workspace/dbt
+      - ./semantic:/workspace/semantic
+      - ./agent:/workspace/agent
+      - ./warehouse:/workspace/warehouse
+      - ./evals:/workspace/evals
+      - ./scripts:/workspace/scripts
+    environment:
+      DBT_PROFILES_DIR: /workspace/dbt
+      WAREHOUSE_PATH: /workspace/warehouse/dev.duckdb
+      DBT_MANIFEST_PATH: /workspace/dbt/target/manifest.json
+      SEMANTIC_MODEL_PATH: /workspace/semantic/metrics.yml
+      AUDIT_LOG_PATH: /workspace/warehouse/audit.jsonl
+    stdin_open: true
+    tty: true
+    command: ["bash"]

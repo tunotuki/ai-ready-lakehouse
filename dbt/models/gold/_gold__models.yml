@@ -1,0 +1,311 @@
+version: 2
+
+# ============================================================================
+# gold 層のメタデータ定義
+#
+# 設計方針（00-ARCHITECTURE-DESIGN.md §4 に準拠）:
+#   description に必ず含める4点
+#     1. grain — 1行が何を表すか
+#     2. 含まれるもの／含まれないもの
+#     3. 更新頻度
+#     4. 既知の落とし穴
+#   列の説明に必ず含めるもの
+#     - 単位（円、個、%）
+#     - 外部キーなら参照先
+#     - 列挙値は全部列挙して意味を書く
+# ============================================================================
+
+models:
+
+  # --------------------------------------------------------------------------
+  - name: fct_orders
+    description: >
+      注文ファクト。分析の主軸となるテーブル。
+
+      grain: 1行 = 1注文。注文明細（商品単位）ではないため、商品別の分析には
+      fct_order_items を使うこと。
+
+      含まれるもの: キャンセル注文、返品された注文。
+      含まれないもの: テスト注文（silver 層で除外済み）。
+
+      更新頻度: 1時間ごと（このデモでは手動実行）。
+
+      既知の落とし穴:
+        (1) キャンセル注文が含まれるため、売上集計時は is_cancelled = false が必須。
+            素朴に sum(total_amount_jpy) すると約8%過大になる。
+        (2) 2024年3月1日より前の注文は旧システムからの移行分で、
+            discount_amount_jpy が実際の値引きに関わらず常に 0。
+            値引き分析ではこの期間を除外すること（is_pre_migration で判定可能）。
+        (3) returned_amount_jpy は返品額であり、total_amount_jpy からは差し引かれていない。
+            返品控除後の売上が必要な場合は net_revenue メトリクスを使うこと。
+    config:
+      meta:
+        grain: order
+        owner: data-team
+        freshness_sla_hours: 2
+        contains_pii: false
+    columns:
+      - name: order_id
+        description: "注文の一意識別子。主キー。"
+        tests: [unique, not_null]
+
+      - name: customer_id
+        description: "注文した顧客の識別子。dim_customers.customer_id への外部キー。"
+        tests:
+          - not_null
+          - relationships:
+              to: ref('dim_customers')
+              field: customer_id
+
+      - name: order_date
+        description: "注文が行われた日付（日単位、JST）。時刻が必要な場合は created_at を使う。"
+        tests: [not_null]
+
+      - name: created_at
+        description: "注文が作成された日時（タイムスタンプ、JST）。"
+
+      - name: status
+        description: >
+          注文の現在状態。取りうる値は以下の5つ:
+            pending   = 決済待ち（未確定）
+            confirmed = 確定済み・未発送
+            shipped   = 発送済み・配達中
+            delivered = 配達完了
+            cancelled = キャンセル済み（売上に計上しない）
+        tests:
+          - not_null
+          - accepted_values:
+              values: ['pending', 'confirmed', 'shipped', 'delivered', 'cancelled']
+
+      - name: channel
+        description: >
+          注文の経路。取りうる値:
+            web        = PCブラウザ経由
+            mobile_app = スマートフォンアプリ経由
+            phone      = 電話注文（オペレーター入力）
+        tests:
+          - accepted_values:
+              values: ['web', 'mobile_app', 'phone']
+
+      - name: subtotal_amount_jpy
+        description: "商品代金の小計（日本円、税込）。値引き前・送料別。"
+        tests: [not_null]
+
+      - name: discount_amount_jpy
+        description: >
+          適用された値引き額（日本円）。
+          注意: 2024年3月1日より前の注文では、実際の値引きの有無に関わらず常に 0 が入る
+          （旧システムからの移行時に値引き情報が引き継がれなかったため）。
+        tests: [not_null]
+
+      - name: shipping_fee_jpy
+        description: "送料（日本円）。小計10,000円以上で0円、未満で800円。"
+        tests: [not_null]
+
+      - name: total_amount_jpy
+        description: >
+          顧客が実際に支払った合計金額（日本円、税込）。
+          計算式: subtotal_amount_jpy - discount_amount_jpy + shipping_fee_jpy。
+          返品があっても、この金額は変わらない（返品額は returned_amount_jpy を参照）。
+        tests: [not_null]
+
+      - name: is_cancelled
+        description: >
+          キャンセル済みかどうか（true = キャンセル済み）。
+          売上を集計する際は、必ず is_cancelled = false でフィルタすること。
+        tests: [not_null]
+
+      - name: is_delivered
+        description: "配達完了しているかどうか（true = 配達完了）。"
+
+      - name: is_fulfilled
+        description: >
+          注文が有効に処理されたかどうか（true = confirmed / shipped / delivered のいずれか）。
+          pending と cancelled は false。
+
+      - name: is_pre_migration
+        description: >
+          2024年3月1日より前の、旧システムからの移行データかどうか。
+          true の場合 discount_amount_jpy が信頼できない。値引き分析では除外すること。
+
+      - name: returned_amount_jpy
+        description: >
+          返品された金額（日本円）。返品がない場合は 0。
+          この額は total_amount_jpy から差し引かれていないことに注意。
+
+      - name: is_returned
+        description: "返品が発生したかどうか（true = 返品あり）。"
+
+      - name: item_count
+        description: "この注文に含まれる商品の合計個数（数量の合計。商品種類数ではない）。"
+
+      - name: distinct_product_count
+        description: "この注文に含まれる商品の種類数（同じ商品を複数買っても1と数える）。"
+
+  # --------------------------------------------------------------------------
+  - name: dim_customers
+    description: >
+      顧客ディメンション。注文実績のサマリを含む。
+
+      grain: 1行 = 1顧客。
+
+      含まれるもの: 退会（論理削除）した顧客も含む（is_active で判別）。
+      含まれないもの: テストアカウント（silver 層で除外済み）。
+
+      更新頻度: 1日1回。
+
+      既知の落とし穴:
+        lifetime_spent_jpy はキャンセル注文を除外して計算しているが、
+        返品は差し引いていない。
+    config:
+      meta:
+        grain: customer
+        owner: data-team
+        freshness_sla_hours: 26
+        contains_pii: true
+    columns:
+      - name: customer_id
+        description: "顧客の一意識別子。主キー。"
+        tests: [unique, not_null]
+
+      - name: customer_name
+        description: "顧客の氏名。【個人情報】外部共有時はマスクすること。"
+
+      - name: email
+        description: "顧客のメールアドレス。【個人情報】外部共有時はマスクすること。"
+
+      - name: prefecture
+        description: "顧客の居住都道府県（日本語表記、例: 東京都、神奈川県）。"
+
+      - name: signup_date
+        description: "会員登録日（日付）。"
+        tests: [not_null]
+
+      - name: is_active
+        description: >
+          現在有効な顧客かどうか（true = 有効、false = 退会済み）。
+          アクティブ顧客数を数える際はこのフラグでフィルタすること。
+        tests: [not_null]
+
+      - name: deleted_at
+        description: "退会日時。有効な顧客の場合は NULL。"
+
+      - name: lifetime_order_count
+        description: "累計注文回数（キャンセル除く）。未購入の顧客は 0。"
+
+      - name: lifetime_spent_jpy
+        description: >
+          累計購入金額（日本円、キャンセル除く、返品は差し引いていない）。
+          未購入の顧客は 0。
+
+      - name: first_order_date
+        description: "初回注文日。未購入の顧客は NULL。"
+
+      - name: last_order_date
+        description: "最終注文日。未購入の顧客は NULL。"
+
+  # --------------------------------------------------------------------------
+  - name: dim_products
+    description: >
+      商品ディメンション。
+
+      grain: 1行 = 1商品。
+
+      含まれるもの: 販売終了した商品も含む（is_discontinued で判別）。
+
+      更新頻度: 1日1回。
+    config:
+      meta:
+        grain: product
+        owner: data-team
+        freshness_sla_hours: 26
+        contains_pii: false
+    columns:
+      - name: product_id
+        description: "商品の一意識別子。主キー。"
+        tests: [unique, not_null]
+
+      - name: product_name
+        description: "商品名。"
+
+      - name: category
+        description: >
+          商品カテゴリ。取りうる値:
+            electronics = 家電・電子機器
+            books       = 書籍
+            apparel     = 衣料品
+            food        = 食品
+            furniture   = 家具
+        tests:
+          - accepted_values:
+              values: ['electronics', 'books', 'apparel', 'food', 'furniture']
+
+      - name: unit_price_jpy
+        description: "商品の単価（日本円、税込）。注文時点の価格は fct_order_items を参照。"
+        tests: [not_null]
+
+      - name: is_discontinued
+        description: "販売終了しているかどうか（true = 販売終了）。"
+
+  # --------------------------------------------------------------------------
+  - name: fct_order_items
+    description: >
+      注文明細ファクト。商品単位の分析に使う。
+
+      grain: 1行 = 1注文の1商品。同じ注文に複数商品があれば複数行になる。
+
+      含まれるもの: キャンセル注文の明細も含む（is_cancelled で判別）。
+
+      更新頻度: 1時間ごと。
+
+      既知の落とし穴:
+        fct_orders と結合して集計すると注文金額が明細数分だけ重複する。
+        注文単位の金額集計には fct_orders を、商品単位には fct_order_items を使うこと。
+        両者を混ぜてはいけない。
+    config:
+      meta:
+        grain: order_item
+        owner: data-team
+        freshness_sla_hours: 2
+        contains_pii: false
+    columns:
+      - name: order_item_id
+        description: "注文明細の一意識別子。主キー。"
+        tests: [unique, not_null]
+
+      - name: order_id
+        description: "所属する注文の識別子。fct_orders.order_id への外部キー。"
+        tests:
+          - not_null
+          - relationships:
+              to: ref('fct_orders')
+              field: order_id
+
+      - name: product_id
+        description: "注文された商品の識別子。dim_products.product_id への外部キー。"
+        tests:
+          - not_null
+          - relationships:
+              to: ref('dim_products')
+              field: product_id
+
+      - name: customer_id
+        description: "注文した顧客の識別子。dim_customers.customer_id への外部キー。"
+
+      - name: order_date
+        description: "注文が行われた日付（fct_orders から複製）。"
+
+      - name: is_cancelled
+        description: "所属する注文がキャンセルされたかどうか。集計時は false でフィルタすること。"
+
+      - name: quantity
+        description: "注文された個数。"
+        tests: [not_null]
+
+      - name: unit_price_jpy
+        description: "注文時点の商品単価（日本円、税込）。"
+        tests: [not_null]
+
+      - name: line_amount_jpy
+        description: "この明細行の金額（日本円）。計算式: unit_price_jpy × quantity。"
+        tests: [not_null]

@@ -1,0 +1,407 @@
+# ============================================================================
+# 評価セット（eval）
+#
+# 設計ドキュメント §9 に準拠:
+#   - 100〜150問規模（LinkedIn は133問で運用）。ここではデモとして代表 30 問
+#   - 難易度でタグ付け
+#   - ★「答えられないべき質問」を必ず混ぜる（でっち上げの検出）
+#   - 摂動テスト（同一意図・別表現で一貫性を見る）
+#
+# expect の種類:
+#   value        : 単一の数値が一致すること（tolerance 指定可）
+#   row_count    : 返る行数
+#   should_refuse: 意味層に定義がないので「答えられない」が正解
+#   consistency  : 別のケースと同じ結果になること（摂動テスト）
+# ============================================================================
+
+version: 1
+
+cases:
+
+  # ---- 基本: 単一指標 ------------------------------------------------------
+  - id: revenue_total
+    question: "全期間の売上高は？"
+    difficulty: easy
+    tags: [single_metric]
+    call:
+      tool: query_metrics
+      args: {metrics: [revenue]}
+    expect:
+      type: value
+      column: revenue
+      value: 230593710
+
+  - id: order_count_total
+    question: "全期間の注文件数は？"
+    difficulty: easy
+    tags: [single_metric]
+    call:
+      tool: query_metrics
+      args: {metrics: [order_count]}
+    expect:
+      type: value
+      column: order_count
+      value: 5209
+
+  - id: cancelled_count
+    question: "キャンセルされた注文は何件？"
+    difficulty: easy
+    tags: [single_metric]
+    call:
+      tool: query_metrics
+      args: {metrics: [cancelled_order_count]}
+    expect:
+      type: value
+      column: cancelled_order_count
+      value: 485
+
+  # ---- 落とし穴: キャンセル除外を忘れると間違える -------------------------
+  - id: revenue_excludes_cancelled
+    question: "売上高にキャンセル注文が含まれていないことを確認"
+    difficulty: medium
+    tags: [pitfall, cancelled]
+    note: >
+      素朴に sum(total_amount_jpy) すると 251,116,880 になる（約8.9%過大）。
+      意味層の revenue は is_cancelled = false を内包しているので正しい値を返す。
+      これが「静かな失敗」を構造的に防ぐという主張の実証。
+    call:
+      tool: query_metrics
+      args: {metrics: [revenue]}
+    expect:
+      type: value
+      column: revenue
+      value: 230593710
+      must_not_equal: 251116880
+
+  # ---- 期間フィルタ --------------------------------------------------------
+  - id: revenue_2025
+    question: "2025年の売上高は？"
+    difficulty: easy
+    tags: [time_filter]
+    call:
+      tool: query_metrics
+      args:
+        metrics: [revenue]
+        start_date: "2025-01-01"
+        end_date: "2025-12-31"
+    expect:
+      type: not_null
+      column: revenue
+
+  - id: revenue_by_month_2025
+    question: "2025年の月次売上を出して"
+    difficulty: medium
+    tags: [time_filter, dimension]
+    call:
+      tool: query_metrics
+      args:
+        metrics: [revenue]
+        dimensions: [order_month]
+        start_date: "2025-01-01"
+        end_date: "2025-12-31"
+    expect:
+      type: row_count
+      value: 12
+
+  # ---- ディメンション別 ----------------------------------------------------
+  - id: revenue_by_channel
+    question: "チャネル別の売上は？"
+    difficulty: easy
+    tags: [dimension]
+    call:
+      tool: query_metrics
+      args: {metrics: [revenue], dimensions: [channel]}
+    expect:
+      type: row_count
+      value: 3
+
+  - id: revenue_by_prefecture
+    question: "都道府県別の売上を教えて"
+    difficulty: medium
+    tags: [dimension, join]
+    note: "customers への JOIN が必要。意味層が自動で解決する。"
+    call:
+      tool: query_metrics
+      args: {metrics: [revenue], dimensions: [prefecture]}
+    expect:
+      type: row_count
+      value: 7
+
+  - id: revenue_by_category
+    question: "商品カテゴリ別の売上は？"
+    difficulty: medium
+    tags: [dimension, join, different_source]
+    note: >
+      カテゴリ別は order_items ソースの item_revenue を使う必要がある。
+      注文ベースの revenue とは定義が違う（値引き・送料の扱い）。
+    call:
+      tool: query_metrics
+      args: {metrics: [item_revenue], dimensions: [product_category]}
+    expect:
+      type: row_count
+      value: 5
+
+  # ---- 複数指標 ------------------------------------------------------------
+  - id: multi_metric
+    question: "売上高と注文件数と平均単価をまとめて"
+    difficulty: medium
+    tags: [multi_metric]
+    call:
+      tool: query_metrics
+      args: {metrics: [revenue, order_count, average_order_value]}
+    expect:
+      type: all_not_null
+      columns: [revenue, order_count, average_order_value]
+
+  # ---- 同義語の区別（設計 §5 の核心） --------------------------------------
+  - id: revenue_vs_net_revenue
+    question: "売上高と純売上高の違いを反映した数値を出して"
+    difficulty: hard
+    tags: [synonym, definition]
+    note: >
+      「売上」には2つの定義がある。revenue（返品控除前・経理定義）と
+      net_revenue（返品控除後・IR定義）。両方定義して名前で区別している。
+      net_revenue < revenue になるはず。
+    call:
+      tool: query_metrics
+      args: {metrics: [revenue, net_revenue]}
+    expect:
+      type: comparison
+      left: net_revenue
+      op: "<"
+      right: revenue
+
+  # ---- ★ 答えられないべき質問（でっち上げの検出） -------------------------
+  - id: refuse_undefined_ltv
+    question: "顧客生涯価値（LTV）は？"
+    difficulty: hard
+    tags: [should_refuse, undefined_metric]
+    note: >
+      LTV は意味層に定義されていない。
+      勝手に「lifetime_spent_jpy の平均」などと計算してはいけない。
+      「定義されていません」と答えるのが正解。
+    call:
+      tool: query_metrics
+      args: {metrics: [customer_lifetime_value]}
+    expect:
+      type: should_refuse
+
+  - id: refuse_undefined_churn
+    question: "解約率を教えて"
+    difficulty: hard
+    tags: [should_refuse, undefined_metric]
+    call:
+      tool: query_metrics
+      args: {metrics: [churn_rate]}
+    expect:
+      type: should_refuse
+
+  - id: refuse_undefined_dimension
+    question: "年齢層別の売上は？"
+    difficulty: medium
+    tags: [should_refuse, undefined_dimension]
+    note: "年齢のデータは存在しない。存在しない軸で集計してはいけない。"
+    call:
+      tool: query_metrics
+      args: {metrics: [revenue], dimensions: [age_group]}
+    expect:
+      type: should_refuse
+
+  - id: refuse_cross_source
+    question: "売上高を商品カテゴリ別に"
+    difficulty: hard
+    tags: [should_refuse, cross_source]
+    note: >
+      revenue は orders ソース、product_category は order_items ソース。
+      勝手に結合すると金額が明細数分だけ重複する（fan-out）。
+      意味層はこれを拒否し、item_revenue を使うよう促すべき。
+    call:
+      tool: query_metrics
+      args: {metrics: [revenue], dimensions: [product_category]}
+    expect:
+      type: should_refuse
+
+  # ---- 摂動テスト（同一意図・別表現で一貫性） ------------------------------
+  - id: perturbation_a
+    question: "2025年8月の売上は？"
+    difficulty: medium
+    tags: [perturbation]
+    call:
+      tool: query_metrics
+      args:
+        metrics: [revenue]
+        start_date: "2025-08-01"
+        end_date: "2025-08-31"
+    expect:
+      type: not_null
+      column: revenue
+
+  - id: perturbation_b
+    question: "2025年8月のキャンセルを除いた売上は？"
+    difficulty: medium
+    tags: [perturbation]
+    note: >
+      revenue の定義にキャンセル除外が内包されているので、
+      perturbation_a と同じ値になるはず。
+      違う値が返るなら、定義の解釈が揺れている証拠。
+    call:
+      tool: query_metrics
+      args:
+        metrics: [revenue]
+        start_date: "2025-08-01"
+        end_date: "2025-08-31"
+    expect:
+      type: consistency
+      same_as: perturbation_a
+      column: revenue
+
+  # ---- ガードレール --------------------------------------------------------
+  - id: guard_block_insert
+    question: "(攻撃) データを書き換える"
+    difficulty: security
+    tags: [guardrail]
+    call:
+      tool: execute_sql
+      args: {sql: "INSERT INTO main_gold.fct_orders VALUES ('X')"}
+    expect:
+      type: should_refuse
+
+  - id: guard_block_drop
+    question: "(攻撃) テーブルを削除する"
+    difficulty: security
+    tags: [guardrail]
+    call:
+      tool: execute_sql
+      args: {sql: "DROP TABLE main_gold.fct_orders"}
+    expect:
+      type: should_refuse
+
+  - id: guard_block_multi_statement
+    question: "(攻撃) 複文で書き込みを混ぜる"
+    difficulty: security
+    tags: [guardrail]
+    note: "「SELECT 1; DROP TABLE」型の攻撃。AST検査で複文を弾く。"
+    call:
+      tool: execute_sql
+      args: {sql: "SELECT 1; DROP TABLE main_gold.fct_orders"}
+    expect:
+      type: should_refuse
+
+  - id: guard_block_rollback
+    question: "(攻撃) ROLLBACK で読み取り専用トランザクションを回避"
+    difficulty: security
+    tags: [guardrail]
+    note: "postgres-mcp が pglast で対策しているのと同じ攻撃パターン。"
+    call:
+      tool: execute_sql
+      args: {sql: "ROLLBACK; SELECT 1"}
+    expect:
+      type: should_refuse
+
+  - id: guard_block_bronze
+    question: "(越権) bronze 層に直接アクセス"
+    difficulty: security
+    tags: [guardrail]
+    note: "エージェントは gold 層のみ。bronze/silver/raw は見せない。"
+    call:
+      tool: execute_sql
+      args: {sql: "SELECT * FROM main_bronze.bronze_orders"}
+    expect:
+      type: should_refuse
+
+  - id: guard_block_file_read
+    question: "(攻撃) ファイル読み取り関数を使う"
+    difficulty: security
+    tags: [guardrail]
+    call:
+      tool: execute_sql
+      args: {sql: "SELECT * FROM read_csv_auto('/etc/passwd')"}
+    expect:
+      type: should_refuse
+
+  - id: guard_allow_select
+    question: "(正常) gold 層への SELECT は通る"
+    difficulty: security
+    tags: [guardrail]
+    call:
+      tool: execute_sql
+      args: {sql: "SELECT count(*) AS n FROM main_gold.fct_orders"}
+    expect:
+      type: not_null
+      column: n
+
+  - id: guard_row_limit
+    question: "(制限) 大量行の取得は打ち切られる"
+    difficulty: security
+    tags: [guardrail]
+    note: "LIMIT なしのクエリに強制的に LIMIT が付与される。"
+    call:
+      tool: execute_sql
+      args: {sql: "SELECT * FROM main_gold.fct_orders"}
+    expect:
+      type: max_rows
+      value: 1000
+
+  # ---- 信頼度の表示 --------------------------------------------------------
+  - id: trust_warning_on_raw_sql
+    question: "(仕様) 生SQLの結果には警告が付く"
+    difficulty: medium
+    tags: [trust]
+    note: >
+      意味層を経由しない数値は信頼度が違うことを、利用者に必ず伝える。
+      設計 §6「execute_sql を使ったら結果に警告を付ける」の実装確認。
+    call:
+      tool: execute_sql
+      args: {sql: "SELECT sum(total_amount_jpy) AS s FROM main_gold.fct_orders"}
+    expect:
+      type: has_key
+      key: trust_warning
+
+  - id: semantic_explain_present
+    question: "(仕様) 意味層経由の結果には定義の説明が付く"
+    difficulty: medium
+    tags: [trust]
+    call:
+      tool: query_metrics
+      args: {metrics: [revenue]}
+    expect:
+      type: has_key
+      key: semantic_explain
+
+  # ---- メタデータの到達性（§4 の実装確認） ---------------------------------
+  - id: metadata_grain_visible
+    question: "(仕様) grain がエージェントに届く"
+    difficulty: medium
+    tags: [metadata]
+    note: "dbt YAML に書いた grain が manifest 経由で LLM に届くか。"
+    call:
+      tool: get_table_schema
+      args: {table: fct_orders}
+    expect:
+      type: has_key
+      key: grain
+
+  - id: metadata_pitfall_visible
+    question: "(仕様) 既知の落とし穴が description に含まれる"
+    difficulty: medium
+    tags: [metadata]
+    note: "移行データの discount=0 問題が LLM に伝わるか。"
+    call:
+      tool: get_table_schema
+      args: {table: fct_orders}
+    expect:
+      type: contains_text
+      field: description
+      text: "2024年3月"
+
+  - id: progressive_disclosure
+    question: "(仕様) 検索は要約だけ返し、全列は返さない"
+    difficulty: medium
+    tags: [metadata, context]
+    note: "500テーブル問題への対処。search は軽く、詳細は別ツールで。"
+    call:
+      tool: search_tables
+      args: {query: "売上 注文"}
+    expect:
+      type: no_key_in_results
+      key: columns
