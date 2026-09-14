@@ -327,6 +327,21 @@ evalはこれらを検出できることを確認している。
 
 ---
 
+## CI
+
+`.ci-template/github-actions-ci.yml` に GitHub Actions の設定を置いてある。
+`.github/workflows/ci.yml` にコピーすれば有効になる（push には `workflow` スコープが必要）。
+
+```bash
+mkdir -p .github/workflows
+cp .ci-template/github-actions-ci.yml .github/workflows/ci.yml
+```
+
+PR ごとに dbt ビルド + eval が走り、結果が artifact として残る。
+**スキーマ変更はモデル変更と同等に破壊的**なので、dbt モデルを触ったら必ず eval を回すこと。
+
+---
+
 ## ライセンス
 
 MIT
