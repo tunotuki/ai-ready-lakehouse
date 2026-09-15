@@ -342,6 +342,22 @@ PR ごとに dbt ビルド + eval が走り、結果が artifact として残る
 
 ---
 
+## ロードマップ
+
+意思決定と未着手タスクは Issue で管理している。
+
+| Issue | 内容 | 状態 |
+|---|---|---|
+| [#1](https://github.com/tunotuki/ai-ready-lakehouse/issues/1) | データの持ち方の選定（リレーショナル / ベクトル / グラフ） | 判断済み・記録 |
+| [#2](https://github.com/tunotuki/ai-ready-lakehouse/issues/2) | ベクトル検索の追加（ハイブリッド検索まで） | 条件付き保留 |
+| [#3](https://github.com/tunotuki/ai-ready-lakehouse/issues/3) | グラフの採用判断 | 見送り（条件を明記） |
+
+方針: **リレーショナル + 意味層を幹とする。** ベクトルとグラフは、
+実際にその種類の質問が発生してから追加する。
+「そのうち必要になりそう」では着手しない — 使われない構造の維持コストだけが残るため。
+
+---
+
 ## ライセンス
 
 MIT
