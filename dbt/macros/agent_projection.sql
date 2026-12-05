@@ -6,6 +6,9 @@
 
   - 未指定・不明な値は `restricted` として扱う（安全側。指定漏れで漏れない）
   - YAML に書かれていない列（SQL にだけある列）は選ばない。同じく安全側
+  - var('agent_projection_denylist') の列は、ラベルに関わらず選ぼうとした時点で失敗させる。
+    dbt build はテストより先に射影を書くので、テストで気づくだけでは機微列が
+    agent.duckdb に一度書かれてしまう。生成時に止めれば、射影は前回の版のまま残る
   - ラベルを付けただけで安全と見なさない。強制の実体は「機微列を持たない別ファイル
     （agent.duckdb）だけをエージェントのプロセスに渡す」こと。このマクロはその生成器
 -#}
@@ -50,6 +53,14 @@
 {#- 射影モデルの本体。例: {{ agent_projection('dim_customers') }} -#}
 {% macro agent_projection(gold_model) -%}
     {%- set cols = agent_public_columns(gold_model) -%}
+    {%- set denied = var('agent_projection_denylist', []) | map('lower') | list -%}
+    {%- for col in cols -%}
+        {%- if execute and (col | lower in denied or 'email' in col | lower) -%}
+            {{ exceptions.raise_compiler_error(
+                "agent_projection: '" ~ gold_model ~ "." ~ col ~ "' は射影禁止の列です"
+                ~ "（agent_projection_denylist）。sensitivity=public の付け間違いではないか確認してください。") }}
+        {%- endif -%}
+    {%- endfor -%}
     {%- if execute and cols | length == 0 -%}
         {{ exceptions.raise_compiler_error(
             "agent_projection: '" ~ gold_model ~ "' に sensitivity=public の列がありません"

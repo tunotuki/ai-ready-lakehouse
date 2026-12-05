@@ -204,8 +204,11 @@ warehouse/agent/agent.duckdb  agent_gold.<表>。gold の sensitivity=public の
 - `dbt/macros/agent_projection.sql` が `public` の列だけを選ぶ SELECT を組み、`dbt/models/agent/` が
   `agent.duckdb` の `agent_gold` に物理テーブルとして出す（ビューにしない。ベーステーブルが同じファイルに
   あると、1 つの検査漏れで全列が読めるため）。列を `public` にする = エージェントに実データが渡る、なので PR で必ず見る。
+- ラベルの付け間違いへの 2 本目の柵: `dbt_project.yml` の `vars.agent_projection_denylist`（`customer_name` / `email`）の列は、
+  ラベルが `public` でもマクロが生成を拒否する（`dbt build` はテストより先に射影を書くため、テストで気づくだけでは
+  機微列が一度 `agent.duckdb` に書かれてしまう。生成時に止めれば射影は前回の版のまま残る）。
 - dbt test（`dbt/tests/assert_*`）: 射影の列が gold の public 列と一致する / `customer_name`・`email` が無い
-  （列名の固定リストで、ラベルの付け間違いも止める）/ 行数が gold と同じ / gold の全列に description と sensitivity がある。
+  （上の禁止リストで、ラベルとは独立に検査）/ 行数が gold と同じ / gold の全列に description と sensitivity がある。
 - `docker-compose.yml` の `mcp` は `warehouse/agent/`（読み取り専用）と `audit/` だけをマウントする。
   `lake.duckdb`・seeds の CSV・dbt のソースは渡さない（eval の lint で固定）。
 - 接続は上の設定を**接続を開くときの config で一度に**与える。AST をすり抜けた SQL でも、
