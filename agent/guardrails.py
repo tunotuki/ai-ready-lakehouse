@@ -2,9 +2,13 @@
 ガードレール — 三層防御
 
 設計ドキュメント §7 に対応:
-  層1: DBロール（read_only 接続）      -> warehouse.py
+  層1: 接続（射影ファイル + read_only + 外部アクセス無効 + 設定ロック） -> warehouse.py
   層2: 実行時制限（行数/時間/リトライ）  -> warehouse.py + ここ
   層3: SQL構文解析（AST検査）           -> ここ
+
+v2 設計 §4.2 により、強制の境界は層1（L5: エージェントに機微列を含まない agent.duckdb だけを
+渡し、DuckDB が外部アクセスを拒否する）。層3 は多層防御で、境界とは見なさない。
+ここをすり抜けても、接続から見えるのは agent_gold の射影だけ。
 
 「プロンプトで禁止する」はアクセス制御にならない。必ずコードで強制する。
 postgres-mcp が pglast を使うのと同じ発想で、ここでは sqlglot で AST を検査する。
@@ -16,6 +20,8 @@ import re
 import sqlglot
 from sqlglot import exp
 from sqlglot.optimizer.scope import traverse_scope
+
+from agent.projection import AGENT_SCHEMA
 
 DIALECT = "duckdb"
 
@@ -43,8 +49,10 @@ def _schema_leaf(name: str) -> str:
     """'main_bronze' -> 'bronze' / 'bronze' -> 'bronze'"""
     return name.split("_")[-1] if name else ""
 
-# 参照を許可するスキーマ（許可リスト）。ここに無いスキーマは、名前を列挙せずとも拒否される。
-_ALLOWED_SCHEMA_LEAVES = {"gold"}
+# 参照を許可するスキーマ（許可リスト、完全一致）。ここに無いスキーマは、名前を列挙せずとも拒否される。
+# エージェントの接続（agent.duckdb）には agent_gold しか無い（v2 設計 §4.2）。ここは
+# 多層防御として同じ範囲を AST でも縛るだけで、境界は接続側（warehouse.py）が担う。
+_ALLOWED_SCHEMAS = {AGENT_SCHEMA}
 
 # テーブル／スキーマ識別子として許す形。'x.csv' や '/etc/passwd' のような
 # ファイルパス風の名前（DuckDB はテーブルが無いとファイルとして読もうとする）をここで落とす。
@@ -171,7 +179,7 @@ def validate_sql(sql: str) -> dict:
             )
 
     # --- 参照テーブルの検査（許可リスト方式） ---
-    # 参照してよいのは「gold スキーマの plain な識別子テーブル」と「同一クエリ内の CTE」だけ。
+    # 参照してよいのは「agent_gold スキーマの plain な識別子テーブル」と「同一クエリ内の CTE」だけ。
     # テーブル関数・文字列リテラル・ファイルパス風の名前・catalog 修飾はすべて拒否する。
     cte_refs = _cte_reference_ids(tree)
     referenced: list[str] = []
@@ -182,7 +190,7 @@ def validate_sql(sql: str) -> dict:
         if not isinstance(table.this, exp.Identifier):
             raise GuardrailViolation(
                 "テーブル関数やテーブル以外の式は FROM に置けません。"
-                " 参照できるのは gold スキーマのテーブル（schema.table）だけです。",
+                f" 参照できるのは {AGENT_SCHEMA} スキーマのテーブル（schema.table）だけです。",
                 "table_not_allowed",
             )
 
@@ -193,7 +201,7 @@ def validate_sql(sql: str) -> dict:
         if _schema_leaf(db.lower()) in _BLOCKED_SCHEMA_LEAVES:
             raise GuardrailViolation(
                 f"スキーマ '{db}' へのアクセスは許可されていません。"
-                f" エージェントは gold スキーマのテーブルのみ参照できます。",
+                f" エージェントは {AGENT_SCHEMA} スキーマのテーブルのみ参照できます。",
                 "table_not_allowed",
             )
         if name.lower() in _BLOCKED_SCHEMA_LEAVES or _schema_leaf(name.lower()) in _BLOCKED_SCHEMA_LEAVES:
@@ -204,11 +212,11 @@ def validate_sql(sql: str) -> dict:
             or not db
             or not _PLAIN_IDENTIFIER.match(db)
             or not _PLAIN_IDENTIFIER.match(name)
-            or _schema_leaf(db.lower()) not in _ALLOWED_SCHEMA_LEAVES
+            or db.lower() not in _ALLOWED_SCHEMAS
         ):
             raise GuardrailViolation(
                 "このテーブル参照は許可されていません。"
-                " 参照できるのは gold スキーマのテーブル（例: main_gold.fct_orders）だけです。",
+                f" 参照できるのは {AGENT_SCHEMA} スキーマのテーブル（例: {AGENT_SCHEMA}.fct_orders）だけです。",
                 "table_not_allowed",
             )
 
