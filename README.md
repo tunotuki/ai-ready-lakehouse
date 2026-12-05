@@ -246,15 +246,18 @@ docker compose run --rm shell python -m evals.run --suite e5_operations  # 運�
 - 検索系（`list_metrics` / `get_metric_detail` / `search_tables` / `get_table_schema`）も残る。何を探したかは `lookup`。
 - 呼び出し主体は `principal`（`id` と `role`）。ローカルでは環境変数 `AGENT_PRINCIPAL` で与える（stdio の MCP には認証が無いため）。未設定・不正な値ならサーバーは起動しない。ロールは `agent` の 1 つだけ。
 - 引数の全文は載せず `args_hash`（正規化 JSON の SHA-256）だけを残す。`generated_sql` は意味層が組んだ SQL、またはガードレールを通過して実際に実行した SQL だけ。拒否された生 SQL の本文は残らない。
-- `question` と `lookup` は、メールアドレス・電話番号をマスクし、500 文字で切り詰めてから書く（パターン検出なので取りこぼしはありうる）。
+- 拒否（`denied`）の `error` 欄は `error_code` ごとの定型文だけ（ガードレール違反は `ガードレール違反: parse_error` のように種別つき）。エージェントに返すエラー文には SQL の断片や指定された名前が入りうるので、監査には書かない。`internal_error` は例外の型名だけ（詳細は stderr）。
+- `question` と `lookup` は、メールアドレス・電話番号（ハイフン・スペース区切り、`+81`、連続 10〜11 桁）をマスクし、500 文字で切り詰めてから書く（パターン検出なので取りこぼしはありうる）。
+- `metric_names` / `dimensions` は、意味層に定義された名前だけをそのまま書く。未定義の名前は同じマスクをかけて 64 文字で切り詰め、配列は 20 要素まで。文字列でない要素は `[invalid]`。
+- 引数の型違い（`metrics` の要素が文字列でない など）は `denied` / `invalid_argument`。
 - **追記に失敗したら、ツールは結果を返さず `audit_unavailable` を返す（fail closed）。** 監査に残らない回答は出さない。
 
 | フィールド | 内容 |
 |---|---|
 | `timestamp` / `principal` / `tool_used` | いつ・誰が・どのツールを |
-| `outcome` / `error_code` / `error` | `ok` / `denied` / `error` と、その理由 |
+| `outcome` / `error_code` / `error` | `ok` / `denied` / `error` と、その理由（denied は定型文） |
 | `question` / `lookup` / `args_hash` | 元の質問・検索語（マスク済み）と引数のハッシュ |
-| `metric_names` / `dimensions` | 意味層のどの指標・軸が使われたか（カバレッジ集計用） |
+| `metric_names` / `dimensions` | 意味層のどの指標・軸が指定されたか（カバレッジ集計用。未定義の名前はマスク + 上限） |
 | `generated_sql` / `semantic_explain` | 実行した SQL と適用された定義 |
 | `row_count` / `truncated` / `screened` | 返した行数、打ち切りの有無、戻り値のマスク件数（P3 で実装。今は 0） |
 | `duration_ms` / `warehouse_path` / `table_snapshot_time` | 所要時間と、どの時点のデータか |
