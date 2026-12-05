@@ -88,7 +88,7 @@ def _cte_reference_ids(tree: exp.Expression) -> set[int]:
     try:
         scopes = traverse_scope(tree)
     except Exception as e:  # 解析できないものは通さない（fail closed）
-        raise GuardrailViolation(f"SQL の構造を解析できませんでした: {e}")
+        raise GuardrailViolation(f"SQL の構造を解析できませんでした: {e}", "parse_error")
     ids: set[int] = set()
     for scope in scopes:
         for table in scope.tables:
@@ -98,7 +98,28 @@ def _cte_reference_ids(tree: exp.Expression) -> set[int]:
 
 
 class GuardrailViolation(Exception):
-    """SQL がガードレールに違反した。LLM に理由を返して修正させる。"""
+    """SQL がガードレールに違反した。LLM に理由を返して修正させる。
+
+    メッセージには SQL の断片（パーサーのエラー文脈、テーブル名など）が入りうる。
+    監査ログには `kind`（違反の種別）だけを書き、メッセージは書かない。
+    """
+
+    KINDS = (
+        "empty",
+        "parse_error",
+        "multiple_statements",
+        "not_select",
+        "forbidden_operation",
+        "table_not_allowed",
+        "file_function",
+        "blocked_function",
+    )
+
+    def __init__(self, message: str, kind: str):
+        if kind not in self.KINDS:
+            raise ValueError(f"unknown guardrail kind: {kind!r}")
+        super().__init__(message)
+        self.kind = kind
 
 
 def validate_sql(sql: str) -> dict:
@@ -109,21 +130,22 @@ def validate_sql(sql: str) -> dict:
     """
     sql_stripped = sql.strip().rstrip(";").strip()
     if not sql_stripped:
-        raise GuardrailViolation("空のクエリです。")
+        raise GuardrailViolation("空のクエリです。", "empty")
 
     # --- 複文の拒否 (「SELECT 1; DROP TABLE x」対策) ---
     try:
         statements = sqlglot.parse(sql_stripped, dialect=DIALECT)
     except Exception as e:
-        raise GuardrailViolation(f"SQL を解析できませんでした: {e}")
+        raise GuardrailViolation(f"SQL を解析できませんでした: {e}", "parse_error")
 
     statements = [s for s in statements if s is not None]
     if len(statements) == 0:
-        raise GuardrailViolation("有効なステートメントがありません。")
+        raise GuardrailViolation("有効なステートメントがありません。", "empty")
     if len(statements) > 1:
         raise GuardrailViolation(
             f"複数のステートメントは実行できません（{len(statements)}件検出）。"
-            f" 1つの SELECT 文のみ許可されています。"
+            f" 1つの SELECT 文のみ許可されています。",
+            "multiple_statements",
         )
 
     tree = statements[0]
@@ -135,7 +157,8 @@ def validate_sql(sql: str) -> dict:
     if not isinstance(root, _ALLOWED_ROOT):
         raise GuardrailViolation(
             f"SELECT 文のみ実行できます（検出: {type(root).__name__}）。"
-            f" このエージェントは読み取り専用です。"
+            f" このエージェントは読み取り専用です。",
+            "not_select",
         )
 
     # --- 禁止ノードの走査（サブクエリ内も含む） ---
@@ -143,7 +166,8 @@ def validate_sql(sql: str) -> dict:
         if isinstance(node, _FORBIDDEN_NODES):
             raise GuardrailViolation(
                 f"許可されていない操作です: {type(node).__name__}。"
-                f" 読み取り専用のため、データ変更・トランザクション制御・設定変更はできません。"
+                f" 読み取り専用のため、データ変更・トランザクション制御・設定変更はできません。",
+                "forbidden_operation",
             )
 
     # --- 参照テーブルの検査（許可リスト方式） ---
@@ -158,7 +182,8 @@ def validate_sql(sql: str) -> dict:
         if not isinstance(table.this, exp.Identifier):
             raise GuardrailViolation(
                 "テーブル関数やテーブル以外の式は FROM に置けません。"
-                " 参照できるのは gold スキーマのテーブル（schema.table）だけです。"
+                " 参照できるのは gold スキーマのテーブル（schema.table）だけです。",
+                "table_not_allowed",
             )
 
         db = table.db or ""
@@ -168,10 +193,11 @@ def validate_sql(sql: str) -> dict:
         if _schema_leaf(db.lower()) in _BLOCKED_SCHEMA_LEAVES:
             raise GuardrailViolation(
                 f"スキーマ '{db}' へのアクセスは許可されていません。"
-                f" エージェントは gold スキーマのテーブルのみ参照できます。"
+                f" エージェントは gold スキーマのテーブルのみ参照できます。",
+                "table_not_allowed",
             )
         if name.lower() in _BLOCKED_SCHEMA_LEAVES or _schema_leaf(name.lower()) in _BLOCKED_SCHEMA_LEAVES:
-            raise GuardrailViolation(f"'{name}' へのアクセスは許可されていません。")
+            raise GuardrailViolation(f"'{name}' へのアクセスは許可されていません。", "table_not_allowed")
 
         if (
             table.catalog
@@ -182,20 +208,23 @@ def validate_sql(sql: str) -> dict:
         ):
             raise GuardrailViolation(
                 "このテーブル参照は許可されていません。"
-                " 参照できるのは gold スキーマのテーブル（例: main_gold.fct_orders）だけです。"
+                " 参照できるのは gold スキーマのテーブル（例: main_gold.fct_orders）だけです。",
+                "table_not_allowed",
             )
 
     # --- 危険関数の検査（スカラー位置も含む補助的な層） ---
     for node in tree.walk():
         if isinstance(node, _FILE_READ_NODES):
             raise GuardrailViolation(
-                "ファイル読み取り関数は使用できません（ファイル/ネットワークアクセスのため）。"
+                "ファイル読み取り関数は使用できません（ファイル/ネットワークアクセスのため）。",
+                "file_function",
             )
         if isinstance(node, exp.Anonymous):
             fname = node.this if isinstance(node.this, str) else ""
             if _is_blocked_function(fname):
                 raise GuardrailViolation(
-                    f"関数 '{fname.lower()}' は使用できません（ファイル/ネットワークアクセスのため）。"
+                    f"関数 '{fname.lower()}' は使用できません（ファイル/ネットワークアクセスのため）。",
+                    "blocked_function",
                 )
 
     return {

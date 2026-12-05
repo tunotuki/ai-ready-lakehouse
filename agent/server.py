@@ -15,6 +15,10 @@ MCP サーバー — 6ツール構成
   2. あれば query_metrics（間違えようがない）
   3. なければ search_tables -> get_table_schema -> execute_sql
   4. execute_sql の結果には「意味層外」の警告が自動で付く
+
+ツールの実処理・拒否判定・監査ログは `agent.gateway.Gateway` に集約している
+（v2 設計 §5.2: 1 呼び出し 1 行、拒否も記録、追記失敗時は fail closed）。
+呼び出し主体は環境変数 AGENT_PRINCIPAL で与える。未設定なら起動しない。
 """
 from __future__ import annotations
 
@@ -29,36 +33,31 @@ from mcp.types import TextContent, Tool
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from agent.catalog import Catalog          # noqa: E402
-from agent.guardrails import (              # noqa: E402
-    GuardrailViolation,
-    enforce_limit,
-    validate_sql,
-)
-from agent.semantic import SemanticError, SemanticLayer  # noqa: E402
-from agent.warehouse import MAX_ROWS, QuotaExceeded, Warehouse  # noqa: E402
+from agent.gateway import Gateway                      # noqa: E402
+from agent.principal import principal_from_env        # noqa: E402
+from agent.warehouse import MAX_ROWS                  # noqa: E402
 
 server = Server("ai-ready-lakehouse")
 
-_semantic = SemanticLayer()
-_catalog = Catalog()
-_warehouse = Warehouse()
+_gateway: Gateway | None = None
+
+
+def get_gateway() -> Gateway:
+    """初回呼び出しで主体を解決してゲートウェイを作る。主体が無ければ PrincipalError。"""
+    global _gateway
+    if _gateway is None:
+        _gateway = Gateway(principal_from_env())
+    return _gateway
 
 
 def _ok(payload) -> list[TextContent]:
     return [TextContent(type="text", text=json.dumps(payload, ensure_ascii=False, indent=2, default=str))]
 
 
-def _err(message: str, hint: str | None = None) -> list[TextContent]:
-    payload = {"ok": False, "error": message}
-    if hint:
-        payload["hint"] = hint
-    return _ok(payload)
-
-
 @server.list_tools()
 async def list_tools() -> list[Tool]:
-    metric_names = sorted(_semantic.metrics)
+    gw = get_gateway()
+    metric_names = sorted(gw.semantic.metrics)
     return [
         Tool(
             name="list_metrics",
@@ -113,6 +112,7 @@ async def list_tools() -> list[Tool]:
                     "end_date": {"type": "string", "description": "終了日 YYYY-MM-DD（含む）"},
                     "order_by": {"type": "string", "description": "並べ替えるカラム（降順）"},
                     "limit": {"type": "integer", "description": f"最大行数（既定 100、上限 {MAX_ROWS}）"},
+                    "question": {"type": "string", "description": "元のユーザー質問（監査ログ用。メール・電話番号はマスクして記録）"},
                 },
                 "required": ["metrics"],
             },
@@ -145,7 +145,7 @@ async def list_tools() -> list[Tool]:
                 "properties": {
                     "table": {
                         "type": "string",
-                        "description": f"テーブル名。利用可能: {_catalog.table_names}",
+                        "description": f"テーブル名。利用可能: {gw.catalog.table_names}",
                     }
                 },
                 "required": ["table"],
@@ -174,97 +174,11 @@ async def list_tools() -> list[Tool]:
 
 @server.call_tool()
 async def call_tool(name: str, arguments: dict) -> list[TextContent]:
-    try:
-        # ---------------- list_metrics ----------------
-        if name == "list_metrics":
-            metrics = _semantic.list_metrics()
-            return _ok({
-                "ok": True,
-                "metrics": metrics,
-                "note": (
-                    "ここに無い指標については、勝手に計算せず"
-                    "「その指標は定義されていません」と回答してください。"
-                    "どうしても必要なら search_tables から生SQLを検討しますが、"
-                    "その場合は数値の信頼度が下がることを明示してください。"
-                ),
-            })
-
-        # ---------------- get_metric_detail ----------------
-        if name == "get_metric_detail":
-            return _ok({"ok": True, **_semantic.metric_detail(arguments["metric"])})
-
-        # ---------------- query_metrics ----------------
-        if name == "query_metrics":
-            limit = min(int(arguments.get("limit", 100)), MAX_ROWS)
-            sql, explain = _semantic.build_query(
-                metrics=arguments["metrics"],
-                dimensions=arguments.get("dimensions"),
-                start_date=arguments.get("start_date"),
-                end_date=arguments.get("end_date"),
-                order_by=arguments.get("order_by"),
-                limit=limit,
-            )
-            result = _warehouse.query(
-                sql,
-                tool="query_metrics",
-                question=arguments.get("question"),
-                semantic_explain=explain,
-                max_rows=limit,
-            )
-            result["generated_sql"] = sql
-            return _ok(result)
-
-        # ---------------- search_tables ----------------
-        if name == "search_tables":
-            if not _catalog.is_loaded:
-                return _err(
-                    "カタログが読み込まれていません（dbt manifest.json が未生成）。",
-                    "先に `docker compose run --rm dbt` を実行してください。",
-                )
-            results = _catalog.search_tables(
-                arguments.get("query", ""), limit=int(arguments.get("limit", 5))
-            )
-            return _ok({
-                "ok": True,
-                "results": results,
-                "note": "詳細が必要なテーブルについて get_table_schema を呼んでください。",
-            })
-
-        # ---------------- get_table_schema ----------------
-        if name == "get_table_schema":
-            return _ok({"ok": True, **_catalog.get_table_schema(arguments["table"])})
-
-        # ---------------- execute_sql ----------------
-        if name == "execute_sql":
-            sql = arguments["sql"]
-            check = validate_sql(sql)              # 層3: AST 検査
-            guarded = enforce_limit(sql, MAX_ROWS)  # 層2: 行数強制
-            result = _warehouse.query(
-                guarded,
-                tool="execute_sql",
-                question=arguments.get("question"),
-                semantic_explain=None,   # -> trust_warning が自動で付く
-                max_rows=MAX_ROWS,
-            )
-            result["guardrail"] = check
-            result["generated_sql"] = guarded
-            return _ok(result)
-
-        return _err(f"不明なツール: {name}")
-
-    except SemanticError as e:
-        return _err(str(e), "list_metrics で利用可能な指標を確認してください。")
-    except GuardrailViolation as e:
-        return _err(f"ガードレール違反: {e}", "読み取り専用の SELECT 文のみ実行できます。")
-    except QuotaExceeded as e:
-        return _err(str(e), "クエリ数の上限に達しました。")
-    except KeyError as e:
-        return _err(str(e).strip("'"))
-    except Exception as e:  # noqa: BLE001
-        return _err(f"{type(e).__name__}: {e}")
+    return _ok(get_gateway().call(name, arguments))
 
 
 async def main() -> None:
+    get_gateway()  # 主体が未設定・不正ならここで起動失敗させる
     async with stdio_server() as (read_stream, write_stream):
         await server.run(read_stream, write_stream, server.create_initialization_options())
 

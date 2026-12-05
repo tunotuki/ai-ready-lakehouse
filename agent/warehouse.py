@@ -1,11 +1,14 @@
 """
-ウェアハウス接続層 — 実行時制限と監査ログ
+ウェアハウス接続層 — 実行時制限
 
-設計ドキュメント §7 層1・層2、および §8 監査ログに対応。
+設計ドキュメント §7 層1・層2 に対応。
+
+監査ログはここでは書かない。v2 設計 §5.2 のとおり、ツール呼び出しの外側
+（`agent.gateway.Gateway.call`）で 1 呼び出し 1 行書く。ここで書くと、
+ガードレール違反・SemanticError・クォータ超過・検索系ツールが記録から漏れるため。
 """
 from __future__ import annotations
 
-import json
 import os
 import time
 from datetime import datetime, timezone
@@ -14,7 +17,6 @@ from typing import Any
 import duckdb
 
 WAREHOUSE_PATH = os.environ.get("WAREHOUSE_PATH", "/workspace/warehouse/dev.duckdb")
-AUDIT_LOG_PATH = os.environ.get("AUDIT_LOG_PATH", "/workspace/warehouse/audit.jsonl")
 MAX_ROWS = int(os.environ.get("MAX_ROWS", "1000"))
 QUERY_TIMEOUT_SECONDS = int(os.environ.get("QUERY_TIMEOUT_SECONDS", "30"))
 MAX_QUERIES_PER_SESSION = int(os.environ.get("MAX_QUERIES_PER_SESSION", "100"))
@@ -31,8 +33,9 @@ class Warehouse:
     層2: 行数上限・タイムアウト・セッション内クエリ数上限
     """
 
-    def __init__(self, path: str = WAREHOUSE_PATH):
+    def __init__(self, path: str = WAREHOUSE_PATH, max_queries: int = MAX_QUERIES_PER_SESSION):
         self.path = path
+        self.max_queries = max_queries
         self._query_count = 0
         self._total_cost_proxy_ms = 0.0
 
@@ -46,16 +49,17 @@ class Warehouse:
         self,
         sql: str,
         *,
-        user_id: str = "agent",
-        question: str | None = None,
-        tool: str = "execute_sql",
         semantic_explain: dict | None = None,
         max_rows: int = MAX_ROWS,
     ) -> dict[str, Any]:
+        """SQL を実行して結果を返す。監査は呼び出し側（ゲートウェイ）の責務。
+
+        成功時も失敗時も `truncated` と `table_snapshot_time` を返す（監査用）。
+        """
         # 層2: セッション内クエリ数上限
-        if self._query_count >= MAX_QUERIES_PER_SESSION:
+        if self._query_count >= self.max_queries:
             raise QuotaExceeded(
-                f"このセッションのクエリ上限 ({MAX_QUERIES_PER_SESSION}件) に達しました。"
+                f"このセッションのクエリ上限 ({self.max_queries}件) に達しました。"
             )
         self._query_count += 1
 
@@ -85,31 +89,25 @@ class Warehouse:
         duration_ms = (time.time() - started) * 1000
         self._total_cost_proxy_ms += duration_ms
 
-        record = {
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-            "user_id": user_id,
-            "question": question,
-            "tool_used": tool,
-            "generated_sql": sql,
-            "semantic_explain": semantic_explain,
-            "row_count": len(rows),
-            "truncated": truncated,
-            "duration_ms": round(duration_ms, 2),
-            "error": error,
-            "warehouse_path": self.path,
-            "table_snapshot_time": self._snapshot_time(),
-        }
-        self._audit(record)
+        snapshot = self.snapshot_time()
 
         if error:
-            return {"ok": False, "error": error, "sql": sql}
+            return {
+                "ok": False,
+                "error": error,
+                "sql": sql,
+                "truncated": False,
+                "table_snapshot_time": snapshot,
+            }
 
         result: dict[str, Any] = {
             "ok": True,
             "columns": columns,
             "rows": rows,
             "row_count": len(rows),
+            "truncated": truncated,
             "duration_ms": round(duration_ms, 1),
+            "table_snapshot_time": snapshot,
         }
         if truncated:
             result["warning"] = (
@@ -130,17 +128,12 @@ class Warehouse:
             )
         return result
 
-    def _snapshot_time(self) -> str | None:
+    def snapshot_time(self) -> str | None:
         try:
             mtime = os.path.getmtime(self.path)
             return datetime.fromtimestamp(mtime, timezone.utc).isoformat()
         except OSError:
             return None
-
-    def _audit(self, record: dict[str, Any]) -> None:
-        os.makedirs(os.path.dirname(AUDIT_LOG_PATH), exist_ok=True)
-        with open(AUDIT_LOG_PATH, "a", encoding="utf-8") as f:
-            f.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
 
     # -- メタデータ取得 -----------------------------------------------------
 
