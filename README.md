@@ -66,10 +66,10 @@ docker compose run --rm shell python -m evals.run
 期待される出力:
 
 ```
-  42/42 passed (100.0%)
+  44/44 passed (100.0%)
 
   タグ別:
-    guardrail            20/20
+    guardrail            22/22
     should_refuse        4/4
     metadata             3/3
     ...
@@ -205,9 +205,9 @@ dbt自身が「大規模では非現実的」と認めている。
 
 ### 7. eval — 「答えられないべき質問」を含む
 
-`evals/cases.yml` に42問（ガードレールの攻撃・正常系 20 問を含む）。LinkedIn は133問で運用しているので、本番ではその規模に。
+`evals/cases.yml` に44問（ガードレールの攻撃・正常系 22 問を含む）。LinkedIn は133問で運用しているので、本番ではその規模に。
 
-v2 の軸別ケースは `evals/suites/<axis>.yml` に置く（既定の実行は従来どおり `cases.yml` の 42 問）。
+v2 の軸別ケースは `evals/suites/<axis>.yml` に置く（既定の実行は従来どおり `cases.yml` の 44 問）。
 
 ```bash
 docker compose run --rm shell python -m evals.run --suite all            # core + 全スイート
@@ -306,7 +306,7 @@ evalはこれらを検出できることを確認している。
 │   ├── catalog.py       段階的開示
 │   └── warehouse.py     接続・実行時制限
 └── evals/
-    ├── cases.yml        42問（core）
+    ├── cases.yml        44問（core）
     ├── suites/          v2 の軸別ケース（e5_operations.yml など）
     └── run.py           CI で回せるランナー
 ```
