@@ -267,6 +267,6 @@ E5 の運用軸は検証の運用項目（起動時間、メモリ、権限前�
 - 列レベルのリネージを sqlglot で生成できるかは未試行。
 - 戻り値のパターン検出（メール・電話）の取りこぼし率は未測定。
 - `execute_sql` を外したときに既存 eval ランナーが影響を受けないことは、コードを読んだ範囲の推測。
-- 既存 30 問は今回再実行していない。リポジトリにコミット済みの `evals/last_run.json` は 30/30 passed を記録している（過去の実行結果であり、今回の確認ではない）。この PR は文書のみでコードを変えていない。
+- 既存 30 問のベースラインは、head 5a5c7c1 の fresh clone で `python scripts/generate_seed_data.py`（コンテナ内）→ `docker compose run --rm dbt`（PASS=49 ERROR=0）→ `docker compose run --rm shell python -m evals.run` を実行して **30/30 passed (100.0%)** を確認した。seed 生成と dbt build を先に行わないと 11/30 になる（warehouse 未構築のため。コードの不具合ではない）。この PR は文書のみでコードを変えていない。
 - リポジトリに `.github/workflows/ci.yml` が無い（`.ci-template/` に雛形のみ）。この PR は文書のみで、CI は走らない。
 - E3 の完全な測定（LLM を繋いだツール選択）は、検証側も未実施で、ここでも設計のみ。
