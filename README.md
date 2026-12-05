@@ -91,8 +91,11 @@ print(w.query(sql, semantic_explain=ex)['rows'])
 ### MCP サーバーとして起動
 
 ```bash
-docker compose run --rm mcp    # stdio で待ち受け
+AGENT_PRINCIPAL=alice docker compose run --rm -T mcp    # stdio で待ち受け。主体 alice として監査に残る
 ```
+
+`AGENT_PRINCIPAL` を省略すると compose の既定値 `local-user` が入る。compose を使わずに
+`python -m agent.server` を直接起動するときは、未設定だと起動しない。
 
 Claude Desktop 等の MCP クライアントから接続する場合の設定例:
 
@@ -204,6 +207,15 @@ dbt自身が「大規模では非現実的」と認めている。
 
 `evals/cases.yml` に44問（ガードレールの攻撃・正常系 22 問を含む）。LinkedIn は133問で運用しているので、本番ではその規模に。
 
+v2 の軸別ケースは `evals/suites/<axis>.yml` に置く（既定の実行は従来どおり `cases.yml` の 44 問）。
+
+```bash
+docker compose run --rm shell python -m evals.run --suite all            # core + 全スイート
+docker compose run --rm shell python -m evals.run --suite e5_operations  # 運用軸（監査・主体）
+```
+
+ランナーは全ケースで「1 呼び出しにつき監査行がちょうど 1 行増える」も検査する。
+
 特に重要なカテゴリ:
 
 | タグ | 内容 |
@@ -227,8 +239,30 @@ dbt自身が「大規模では非現実的」と認めている。
 
 ### 8. 監査ログ
 
-全クエリを `warehouse/audit.jsonl` に記録。生成SQL全文とスナップショット時刻を保存するので、
-「資料に載った数字がどこから来たか」を後から追える。
+ツール呼び出しの唯一の入口 `agent/gateway.py` が、**1 呼び出しにつき 1 行** `warehouse/audit.jsonl` に書く
+（[v2 設計 §5.2](docs/design/v2-ontology-reflection.md)）。MCP サーバーも eval ランナーも同じゲートウェイを通る。
+
+- 成功（`ok`）だけでなく、**拒否（`denied`）も失敗（`error`）も残る**。ガードレール違反・未定義の指標・クォータ超過・引数の誤り・不明なツール名も 1 行。
+- 検索系（`list_metrics` / `get_metric_detail` / `search_tables` / `get_table_schema`）も残る。何を探したかは `lookup`。
+- 呼び出し主体は `principal`（`id` と `role`）。ローカルでは環境変数 `AGENT_PRINCIPAL` で与える（stdio の MCP には認証が無いため）。未設定・不正な値ならサーバーは起動しない。ロールは `agent` の 1 つだけ。
+- 引数の全文は載せず `args_hash`（正規化 JSON の SHA-256）だけを残す。`generated_sql` は意味層が組んだ SQL、またはガードレールを通過して実際に実行した SQL だけ。拒否された生 SQL の本文は残らない。
+- 拒否（`denied`）の `error` 欄は `error_code` ごとの定型文だけ（ガードレール違反は `ガードレール違反: parse_error` のように種別つき）。エージェントに返すエラー文には SQL の断片や指定された名前が入りうるので、監査には書かない。`internal_error` は例外の型名だけ（詳細は stderr）。
+- `question` と `lookup` は、メールアドレス・電話番号（ハイフン・スペース区切り、`+81`、連続 10〜11 桁）をマスクし、500 文字で切り詰めてから書く（パターン検出なので取りこぼしはありうる）。
+- `metric_names` / `dimensions` は、意味層に定義された名前だけをそのまま書く。未定義の名前は同じマスクをかけて 64 文字で切り詰め、配列は 20 要素まで。文字列でない要素は `[invalid]`。
+- 引数の型違い（`metrics` の要素が文字列でない など）は `denied` / `invalid_argument`。
+- **追記に失敗したら、ツールは結果を返さず `audit_unavailable` を返す（fail closed）。** 監査に残らない回答は出さない。
+
+| フィールド | 内容 |
+|---|---|
+| `timestamp` / `principal` / `tool_used` | いつ・誰が・どのツールを |
+| `outcome` / `error_code` / `error` | `ok` / `denied` / `error` と、その理由（denied は定型文） |
+| `question` / `lookup` / `args_hash` | 元の質問・検索語（マスク済み）と引数のハッシュ |
+| `metric_names` / `dimensions` | 意味層のどの指標・軸が指定されたか（カバレッジ集計用。未定義の名前はマスク + 上限） |
+| `generated_sql` / `semantic_explain` | 実行した SQL と適用された定義 |
+| `row_count` / `truncated` / `screened` | 返した行数、打ち切りの有無、戻り値のマスク件数（P3 で実装。今は 0） |
+| `duration_ms` / `warehouse_path` / `table_snapshot_time` | 所要時間と、どの時点のデータか |
+
+生成SQL全文とスナップショット時刻が残るので、「資料に載った数字がどこから来たか」を後から追える。
 
 ---
 
@@ -264,12 +298,16 @@ evalはこれらを検出できることを確認している。
 │   └── metrics.yml      ★指標定義（Git管理・PRレビュー対象）
 ├── agent/
 │   ├── server.py        MCPサーバー（6ツール）
+│   ├── gateway.py       ツール呼び出しの入口。拒否判定と監査（1 呼び出し 1 行）
+│   ├── principal.py     呼び出し主体（AGENT_PRINCIPAL）
+│   ├── audit.py         監査ログの書き込み・マスク
 │   ├── semantic.py      決定論的SQL生成エンジン
 │   ├── guardrails.py    AST検査（層3）
 │   ├── catalog.py       段階的開示
-│   └── warehouse.py     接続・実行時制限・監査ログ
+│   └── warehouse.py     接続・実行時制限
 └── evals/
-    ├── cases.yml        44問
+    ├── cases.yml        44問（core）
+    ├── suites/          v2 の軸別ケース（e5_operations.yml など）
     └── run.py           CI で回せるランナー
 ```
 
