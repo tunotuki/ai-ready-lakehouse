@@ -31,7 +31,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Iterable
 
-from jsonschema import Draft202012Validator
+from jsonschema import Draft202012Validator, validators
 
 from agent.warehouse import MAX_ROWS
 
@@ -189,8 +189,20 @@ RAW_SQL_TOOL_NAMES = ("execute_sql",)
 # どこかのツール面に存在するツール名の全体（監査の tool_used をそのまま書いてよい名前）
 ALL_TOOL_NAMES = DEFAULT_TOOL_NAMES + RAW_SQL_TOOL_NAMES
 
+def _is_strict_integer(_checker, instance: Any) -> bool:
+    # JSON Schema の integer は「小数部が 0 の数値」（2.0 など）も整数とみなす。
+    # 下流（fetchmany / スライス）は Python の int しか受け付けないので、bool でない int だけを通す。
+    return isinstance(instance, int) and not isinstance(instance, bool)
+
+
+# 標準の Draft 2020-12 と同じで、integer の判定だけを厳しくした検証器
+_StrictValidator = validators.extend(
+    Draft202012Validator,
+    type_checker=Draft202012Validator.TYPE_CHECKER.redefine("integer", _is_strict_integer),
+)
+
 _SCHEMAS = {name: spec.input_schema for name, spec in _specs([], []).items()}
-_VALIDATORS = {name: Draft202012Validator(schema) for name, schema in _SCHEMAS.items()}
+_VALIDATORS = {name: _StrictValidator(schema) for name, schema in _SCHEMAS.items()}
 for _schema in _SCHEMAS.values():
     Draft202012Validator.check_schema(_schema)
 

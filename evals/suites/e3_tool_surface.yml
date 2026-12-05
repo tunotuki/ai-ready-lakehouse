@@ -116,6 +116,39 @@ cases:
       args: {metrics: [revenue], limit: true}
     expect: {type: error_code, code: invalid_argument}
 
+  - id: e3_args_limit_float
+    question: "(E3) limit に 2.0（小数部 0 の数値）→ denied / invalid_argument。SQL は組まれない"
+    tags: [e3, args, audit, denied]
+    note: >
+      JSON Schema の integer は 2.0 を整数とみなすが、下流（fetchmany）は int しか受け付けず、
+      query_failed のエラー文に集計結果の表示が入っていた（P3 レビュー round 1）。bool でない int だけを通す。
+    call:
+      tool: query_metrics
+      args: {metrics: [revenue], dimensions: [channel], limit: 2.0}
+    expect:
+      type: audit_record
+      result_ok: false
+      fields: {outcome: denied, error_code: invalid_argument, generated_sql: null, row_count: null}
+
+  - id: e3_args_limit_float_at_max
+    question: "(E3) limit に 1000.0 → 上限の検査を通っても denied / invalid_argument（整数）"
+    tags: [e3, args, denied]
+    call:
+      tool: query_metrics
+      args: {metrics: [revenue], dimensions: [channel], limit: 1000.0}
+    expect: {type: error_code, code: invalid_argument, no_rows: true, error_contains: ["limit", "整数"]}
+
+  - id: e3_args_search_limit_float
+    question: "(E3) search_tables の limit に 3.0 → internal_error ではなく denied / invalid_argument"
+    tags: [e3, args, audit, denied]
+    call:
+      tool: search_tables
+      args: {query: "注文", limit: 3.0}
+    expect:
+      type: audit_record
+      result_ok: false
+      fields: {tool_used: search_tables, outcome: denied, error_code: invalid_argument}
+
   - id: e3_args_question_too_long
     question: "(E3) question が 2000 文字を超える → denied。監査の question は 500 文字で切り詰め"
     tags: [e3, args, audit, denied]
@@ -344,6 +377,50 @@ cases:
       result_ok: false
       audit_screened: 1
       absent_texts: ["saburo@example.com"]
+
+  - id: e3_screen_long_cell_linear_time
+    question: "(E3) 10 万文字の英数字セル（'@' なし・あり）でもスクリーニングは 2 秒以内に終わる"
+    tags: [e3, screening, performance]
+    note: >
+      メールの正規表現が二乗時間だと 10 万文字で 18 秒かかった（P3 レビュー round 1）。
+      QUERY_TIMEOUT_SECONDS の外側なので、ここで時間の上限を固定する。最後の列は '@' を含み、
+      早期リターンを通らずに正規表現が走る経路も測る。
+    surface: analyst
+    call:
+      tool: execute_sql
+      args: {sql: "SELECT repeat('a', 100000) AS s1, repeat('1', 100000) AS s2, repeat('a', 100000) || '@' || repeat('b', 100000) AS s3 FROM agent_gold.dim_products LIMIT 1"}
+    expect:
+      type: screened
+      result_ok: true
+      audit_screened: 3
+      max_duration_ms: 2000
+      screening: {masked: 0, truncated_cells: 3}
+
+  - id: e3_screen_masked_column_names_distinct
+    question: "(E3) マスク後に同じになる列名は番号で区別され、値が消えない"
+    tags: [e3, screening]
+    surface: analyst
+    call:
+      tool: execute_sql
+      args: {sql: "SELECT 'value_one' AS \"a@example.com\", 'value_two' AS \"b@example.com\" FROM agent_gold.dim_products LIMIT 1"}
+    expect:
+      type: screened
+      result_ok: true
+      audit_screened: 2
+      absent_texts: ["a@example.com", "b@example.com"]
+      present_texts: ["value_one", "value_two", "[email]#2"]
+
+  - id: e3_screen_denied_counts_in_audit
+    question: "(E3) denied の経路でエラー文をマスクしたら、監査の screened にも数える"
+    tags: [e3, screening, audit, denied]
+    call:
+      tool: "taro@example.com"
+      args: {}
+    expect:
+      type: screened
+      result_ok: false
+      audit_screened: 1
+      absent_texts: ["taro@example.com"]
 
   - id: e3_screen_audit_generated_sql_masked
     question: "(E3) 監査の generated_sql に入ったリテラルのメールアドレスもマスクされる"
