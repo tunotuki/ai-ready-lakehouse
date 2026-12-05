@@ -9,11 +9,17 @@ L5（v2 設計 §4.2）の約束のうち、ツールの呼び出しでは確か
   - compose の mcp サービスに、射影以外のデータ（lake.duckdb・seeds）が渡らない
   - agent.duckdb の列 = gold の sensitivity=public の列（カタログと突き合わせ）
   - 接続先が lake.duckdb なら起動時の検査で止まる
+
+P3（v2 設計 §5.1）のツール面の約束:
+  - 生 SQL を出すのは mcp-analyst（agent.server_analyst）だけで、ENABLE_RAW_SQL=1 が無ければ起動しない
+  - 全ツールの引数スキーマが未知キーを拒否し、上限を持つ
 """
 from __future__ import annotations
 
 import json
 import os
+import subprocess
+import sys
 import tempfile
 from collections.abc import Callable
 from typing import Any
@@ -29,6 +35,14 @@ from agent.projection import (
     max_sensitivity,
 )
 from agent.semantic import SEMANTIC_MODEL_PATH, SemanticLayer, SemanticModelError
+from agent.tools import (
+    ALL_TOOL_NAMES,
+    RAW_SQL_ENV,
+    SURFACE_ANALYST,
+    RawSqlDisabled,
+    require_raw_sql_enabled,
+    tool_specs,
+)
 from agent.warehouse import ProjectionError, Warehouse
 
 LAKE_PATH = os.environ.get("LAKE_PATH", "/workspace/warehouse/lake.duckdb")
@@ -88,29 +102,91 @@ def semantic_agent_gold_only() -> str:
     return f"本物は {len(tables)} 表とも agent_gold、変異 {len(mutants)} 件はすべて読み込みで失敗"
 
 
-def compose_mcp_mounts() -> str:
-    """mcp サービスのマウントは許可リストどおり。データは射影だけ、読み取り専用。"""
-    with open(COMPOSE_FILE_PATH, encoding="utf-8") as f:
-        compose = yaml.safe_load(f)
-    mcp = compose["services"]["mcp"]
+# マウントを検査する MCP サービス（既定のツール面と、生 SQL つきの分析者向け）
+MCP_SERVICES = ("mcp", "mcp-analyst")
+
+
+def _check_mcp_service(name: str, svc: dict) -> str:
     seen: dict[str, str] = {}
-    for vol in mcp.get("volumes") or []:
-        _check(isinstance(vol, str), f"短い書式以外のマウントは検査できない: {vol!r}")
+    for vol in svc.get("volumes") or []:
+        _check(isinstance(vol, str), f"{name}: 短い書式以外のマウントは検査できない: {vol!r}")
         parts = vol.split(":")
         src, dst = parts[0], parts[1]
         mode = parts[2] if len(parts) > 2 else "rw"
-        _check(src in MCP_ALLOWED_MOUNTS, f"許可リストに無いマウント: {vol}")
+        _check(src in MCP_ALLOWED_MOUNTS, f"{name}: 許可リストに無いマウント: {vol}")
         if MCP_ALLOWED_MOUNTS[src]:
-            _check(mode == "ro", f"読み取り専用でない: {vol}")
-        _check("lake" not in vol and "seeds" not in vol, f"lake / seeds がマウントされている: {vol}")
+            _check(mode == "ro", f"{name}: 読み取り専用でない: {vol}")
+        _check("lake" not in vol and "seeds" not in vol, f"{name}: lake / seeds がマウントされている: {vol}")
         seen[src] = dst
-    _check("./warehouse/agent" in seen, "射影のディレクトリがマウントされていない")
-    env = mcp.get("environment") or {}
+    _check("./warehouse/agent" in seen, f"{name}: 射影のディレクトリがマウントされていない")
+    env = svc.get("environment") or {}
     wpath = env.get("WAREHOUSE_PATH", "")
     _check(wpath.startswith(seen["./warehouse/agent"] + "/"),
-           f"WAREHOUSE_PATH={wpath!r} が射影のマウント先の下に無い")
-    _check(wpath.endswith("/agent.duckdb"), f"WAREHOUSE_PATH={wpath!r} が agent.duckdb でない")
-    return f"mcp のマウント {sorted(seen)}、WAREHOUSE_PATH={wpath}"
+           f"{name}: WAREHOUSE_PATH={wpath!r} が射影のマウント先の下に無い")
+    _check(wpath.endswith("/agent.duckdb"), f"{name}: WAREHOUSE_PATH={wpath!r} が agent.duckdb でない")
+    return wpath
+
+
+def compose_mcp_mounts() -> str:
+    """mcp / mcp-analyst のマウントは許可リストどおり。データは射影だけ、読み取り専用。
+
+    生 SQL を出すのは mcp-analyst だけ: mcp は既定のエントリ（agent.server）で ENABLE_RAW_SQL を持たず、
+    mcp-analyst は agent.server_analyst で ENABLE_RAW_SQL=1。
+    """
+    with open(COMPOSE_FILE_PATH, encoding="utf-8") as f:
+        compose = yaml.safe_load(f)
+    services = compose["services"]
+    out = []
+    for name in MCP_SERVICES:
+        _check(name in services, f"compose に {name} サービスが無い")
+        out.append(f"{name}: WAREHOUSE_PATH={_check_mcp_service(name, services[name])}")
+    mcp, analyst = services["mcp"], services["mcp-analyst"]
+    _check(mcp.get("command") == ["python", "-m", "agent.server"], f"mcp の command: {mcp.get('command')}")
+    _check("ENABLE_RAW_SQL" not in (mcp.get("environment") or {}), "mcp に ENABLE_RAW_SQL がある")
+    _check(analyst.get("command") == ["python", "-m", "agent.server_analyst"],
+           f"mcp-analyst の command: {analyst.get('command')}")
+    _check(str((analyst.get("environment") or {}).get("ENABLE_RAW_SQL")) == "1", "mcp-analyst に ENABLE_RAW_SQL=1 が無い")
+    return "; ".join(out) + "。生 SQL は mcp-analyst だけ"
+
+
+def analyst_entry_requires_env() -> str:
+    """agent.server_analyst は ENABLE_RAW_SQL=1 が無ければ起動しない（mcp を読み込む前に止まる）。"""
+    env = {k: v for k, v in os.environ.items() if k != RAW_SQL_ENV}
+    for label, extra in (("未設定", {}), ("0", {RAW_SQL_ENV: "0"}), ("true", {RAW_SQL_ENV: "true"})):
+        proc = subprocess.run(
+            [sys.executable, "-m", "agent.server_analyst"],
+            env={**env, **extra}, capture_output=True, text=True, timeout=60,
+            cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        )
+        _check(proc.returncode == 2, f"ENABLE_RAW_SQL={label}: 終了コード {proc.returncode}（期待 2）: {proc.stderr[-200:]}")
+        _check(RAW_SQL_ENV in proc.stderr, f"ENABLE_RAW_SQL={label}: 理由が stderr に無い: {proc.stderr[-200:]}")
+    try:
+        require_raw_sql_enabled({RAW_SQL_ENV: "1"})
+    except RawSqlDisabled as e:
+        raise LintFailed(f"ENABLE_RAW_SQL=1 で拒否された: {e}") from None
+    return "未設定 / 0 / true はいずれも終了コード 2 で起動しない。1 のときだけ通る"
+
+
+def tool_schemas_strict() -> str:
+    """全ツールの引数スキーマは未知キーを拒否し、文字列・配列に上限がある。"""
+    problems: list[str] = []
+    for spec in tool_specs(SURFACE_ANALYST, metric_names=[], table_names=[]):
+        schema = spec.input_schema
+        if schema.get("additionalProperties") is not False:
+            problems.append(f"{spec.name}: additionalProperties が false でない")
+        for pname, prop in (schema.get("properties") or {}).items():
+            if prop.get("type") == "string" and "maxLength" not in prop:
+                problems.append(f"{spec.name}.{pname}: maxLength が無い")
+            if prop.get("type") == "array":
+                if "maxItems" not in prop:
+                    problems.append(f"{spec.name}.{pname}: maxItems が無い")
+                items = prop.get("items") or {}
+                if items.get("type") == "string" and "maxLength" not in items:
+                    problems.append(f"{spec.name}.{pname}[]: maxLength が無い")
+            if prop.get("type") == "integer" and not ("minimum" in prop and "maximum" in prop):
+                problems.append(f"{spec.name}.{pname}: 範囲が無い")
+    _check(not problems, f"不足: {problems}")
+    return f"{len(ALL_TOOL_NAMES)} ツールとも未知キー拒否・文字列/配列/整数に上限"
 
 
 def projection_matches_catalog() -> str:
@@ -217,6 +293,8 @@ LINTS: dict[str, Callable[[], str]] = {
         startup_rejects_lake,
         catalog_agent_tables,
         gold_columns_documented,
+        analyst_entry_requires_env,
+        tool_schemas_strict,
     )
 }
 

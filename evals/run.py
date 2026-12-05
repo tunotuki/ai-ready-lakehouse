@@ -14,6 +14,14 @@ MCP サーバーのツール層を直接呼び出して検証する（stdio を�
                                ガードレール（AST）とゲートウェイを通さない = 「AST をすり抜けた」
                                ときに DuckDB 自身が何を拒否するかを見る（v2 設計 §4.2）。監査行は 0
     lint:        <名前>        evals/lints.py の検査を実行する（設定・生成物の静的な検査）。監査行は 0
+    tools:       {}            ゲートウェイのツール面（MCP の list_tools と同じ定義）を取る。監査行は 0
+                               結果は {ok, tools: [名前], specs: [{name, input_schema}]}
+
+ツール面（v2 設計 §5.1、P3）:
+    ケースの `surface: default | analyst` で、どちらのツール面のゲートウェイを通すかを選ぶ。
+    省略時は、execute_sql の呼び出しだけ analyst（P3 より前に書いたケースとの後方互換。
+    生 SQL は analyst のツール面にしか無い）、それ以外は default。既定のツール面に
+    execute_sql が無いことは、surface: default を明示したケースで確かめる。
 
 スイート:
     core   evals/cases.yml（既定。従来の 42 問）
@@ -43,6 +51,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from agent.audit import AuditLog
 from agent.gateway import Gateway
 from agent.principal import Principal, PrincipalError, principal_from_env
+from agent.tools import RAW_SQL_TOOL_NAMES, SURFACE_ANALYST, SURFACE_DEFAULT
 from agent.warehouse import Warehouse
 from evals.lints import run_lint
 
@@ -97,6 +106,18 @@ def _dig(record: dict, dotted: str) -> Any:
 _MISSING = object()
 
 
+def expand_args(value: Any) -> Any:
+    """ケースの引数の中の {"$repeat": 文字列, "times": N} を、その文字列の N 回繰り返しに展開する
+    （長さ上限のケースで、長い文字列を YAML に直接書かないため）。"""
+    if isinstance(value, dict):
+        if set(value) == {"$repeat", "times"}:
+            return str(value["$repeat"]) * int(value["times"])
+        return {k: expand_args(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [expand_args(v) for v in value]
+    return value
+
+
 class Runner:
     def __init__(self):
         self.gateway = Gateway(EVAL_PRINCIPAL)
@@ -113,7 +134,7 @@ class Runner:
         """setup を適用して 1 ケース実行し、(結果, 増えた監査行) を返す。"""
         setup = case.get("setup") or {}
         gw = self.gateway
-        saved = (gw.principal, gw.warehouse, gw.audit)
+        saved = (gw.principal, gw.warehouse, gw.audit, gw.surface)
         try:
             if "principal_env" in setup:
                 try:
@@ -122,6 +143,7 @@ class Runner:
                     return {"ok": False, "error": str(e), "error_code": "invalid_principal"}, []
             if "max_queries" in setup:
                 gw.warehouse = Warehouse(max_queries=int(setup["max_queries"]))
+            gw.surface = self.case_surface(case)
             if setup.get("audit") == "unwritable":
                 # 監査ログのパスにディレクトリを置き、追記を必ず失敗させる
                 blocked = os.path.join(self._tmp, f"{case['id']}.jsonl")
@@ -131,12 +153,19 @@ class Runner:
             offset = _audit_size(gw.audit.path)
             if "lint" in case:
                 result = run_lint(case["lint"])
+            elif "tools" in case:
+                specs = gw.list_tools()
+                result = {
+                    "ok": True,
+                    "tools": [s.name for s in specs],
+                    "specs": [{"name": s.name, "input_schema": s.input_schema} for s in specs],
+                }
             elif "connection" in case:
                 # ガードレールもゲートウェイも通さない。接続の設定だけが効く
                 result = Warehouse().query(case["connection"]["sql"])
             else:
                 call = case["call"]
-                result = self.call(call["tool"], call.get("args", {}))
+                result = self.call(call["tool"], expand_args(call.get("args", {})))
             new_rows = []
             for line in _audit_lines_since(gw.audit.path, offset):
                 try:
@@ -145,10 +174,17 @@ class Runner:
                     new_rows.append({"_unparseable": line})
             return result, new_rows
         finally:
-            gw.principal, gw.warehouse, gw.audit = saved
+            gw.principal, gw.warehouse, gw.audit, gw.surface = saved
+
+    @staticmethod
+    def case_surface(case: dict) -> str:
+        if "surface" in case:
+            return case["surface"]
+        call = case.get("call") or {}
+        return SURFACE_ANALYST if call.get("tool") in RAW_SQL_TOOL_NAMES else SURFACE_DEFAULT
 
     def check_audit_count(self, case: dict, rows: list[dict]) -> tuple[bool, str]:
-        # ツール呼び出しは 1 行。接続直叩きと lint はゲートウェイを通らないので 0 行
+        # ツール呼び出しは 1 行。接続直叩き・lint・ツール一覧はゲートウェイの呼び出しではないので 0 行
         default = 1 if "call" in case else 0
         want = (case.get("expect") or {}).get("audit_rows", default)
         if len(rows) != want:
@@ -233,6 +269,52 @@ class Runner:
 
         if t == "lint":
             return bool(result.get("ok")), str(result.get("message"))[:200]
+
+        if t == "tool_absent":
+            # ツール面に、指定した名前・名前の部分文字列（書き込み系の動詞など）が無いこと
+            names = result.get("tools")
+            if not result.get("ok") or not isinstance(names, list):
+                return False, f"ツール一覧が取れない: {result}"
+            for name in exp.get("names") or []:
+                if name in names:
+                    return False, f"ツール面に {name!r} がある"
+            for pat in exp.get("patterns") or []:
+                hit = [n for n in names if pat in n.lower()]
+                if hit:
+                    return False, f"ツール面に {pat!r} を含む名前がある: {hit}"
+            if "exact" in exp and sorted(names) != sorted(exp["exact"]):
+                return False, f"ツール面が違う: {sorted(names)}（期待 {sorted(exp['exact'])}）"
+            return True, f"{len(names)} 個: {names}"
+
+        if t == "screened":
+            # 戻り値のスクリーニング（v2 設計 §5.1）。監査の screened と戻り値の書き換えを見る
+            rows = self.audit_rows.get(case["id"]) or []
+            if not rows:
+                return False, "監査行が増えていない"
+            got = rows[-1].get("screened")
+            if "result_ok" in exp and result.get("ok") is not exp["result_ok"]:
+                return False, f"ツールの ok={result.get('ok')}（期待 {exp['result_ok']}）"
+            if "audit_screened" in exp and got != exp["audit_screened"]:
+                return False, f"監査 screened={got!r}（期待 {exp['audit_screened']}）"
+            if "audit_screened_min" in exp and not (isinstance(got, int) and got >= exp["audit_screened_min"]):
+                return False, f"監査 screened={got!r}（期待 {exp['audit_screened_min']} 以上）"
+            # 見るのはスクリーニングの対象（行・列名・エラー文）だけ。generated_sql は
+            # エージェント自身が書いた SQL なので、リテラルがそのまま入っていてよい
+            raw = json.dumps({k: result.get(k) for k in ("rows", "columns", "error")},
+                             ensure_ascii=False, default=str)
+            for text in exp.get("absent_texts") or []:
+                if text in raw:
+                    return False, f"戻り値に {text!r} が残っている"
+            for text in exp.get("present_texts") or []:
+                if text not in raw:
+                    return False, f"戻り値に {text!r} が無い"
+            for key, want in (exp.get("screening") or {}).items():
+                have = (result.get("screening") or {}).get(key)
+                if have != want:
+                    return False, f"戻り値 screening.{key}={have!r}（期待 {want!r}）"
+            if exp.get("no_screening_key") and "screening" in result:
+                return False, f"書き換えが無いのに screening が付いている: {result['screening']}"
+            return True, f"screened={got} screening={result.get('screening', {}).get('masked', 0)}/{result.get('screening', {}).get('truncated_cells', 0)} row_count={result.get('row_count')}"
 
         if t == "absent":
             # 戻り値と、増えた監査行のどこにも出てはいけない文字列

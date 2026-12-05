@@ -274,6 +274,10 @@ cases:
   - id: audit_dimensions_undefined_masked
     question: "(E5) 未定義の軸名に入れたメール・電話番号はマスクして残す"
     tags: [e5, audit, masking]
+    note: >
+      P3（#15）で引数の JSON Schema 検証が意味層より前に入り、この入力は意味層に届く前に
+      invalid_argument で拒否されるようになった（名前の文字種）。このケースが見るのは監査のマスク・上限で、
+      それは検証の前に控えるので変わらない。
     call:
       tool: query_metrics
       args: {metrics: [revenue], dimensions: ["taro@example.com 090-1234-5678"]}
@@ -282,8 +286,8 @@ cases:
       result_ok: false
       fields:
         outcome: denied
-        error_code: semantic_error
-        error: "意味層の定義外の指定（指標・軸・組み合わせ・order_by）"
+        error_code: invalid_argument
+        error: "引数の型・値が不正"
         metric_names: [revenue]
         dimensions: ["[email] [phone]"]
       absent_text: ["taro@example.com", "090-1234-5678"]
@@ -291,39 +295,51 @@ cases:
   - id: audit_metric_names_long_truncated
     question: "(E5) 未定義の長い指標名は上限で切り詰め、error 欄にも残らない"
     tags: [e5, audit, masking]
+    note: >
+      P3（#15）で引数の JSON Schema 検証が意味層より前に入り、この入力は意味層に届く前に
+      invalid_argument で拒否されるようになった（名前の最大長 64）。このケースが見るのは監査のマスク・上限で、
+      それは検証の前に控えるので変わらない。
     call:
       tool: query_metrics
       args: {metrics: ["yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy"]}
     expect:
       type: audit_record
       result_ok: false
-      fields: {outcome: denied, error_code: semantic_error}
+      fields: {outcome: denied, error_code: invalid_argument}
       contains: {metric_names: "truncated 133 chars"}
       absent_text: ["yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy"]
 
   - id: audit_metric_names_too_many_items
     question: "(E5) 指標名の要素数にも上限をかける"
     tags: [e5, audit, masking]
+    note: >
+      P3（#15）で引数の JSON Schema 検証が意味層より前に入り、この入力は意味層に届く前に
+      invalid_argument で拒否されるようになった（metrics の要素数上限 20）。このケースが見るのは監査のマスク・上限で、
+      それは検証の前に控えるので変わらない。
     call:
       tool: query_metrics
       args: {metrics: [m01, m02, m03, m04, m05, m06, m07, m08, m09, m10, m11, m12, m13, m14, m15, m16, m17, m18, m19, m20, m21, m22, m23, m24, m25]}
     expect:
       type: audit_record
       result_ok: false
-      fields: {outcome: denied, error_code: semantic_error}
+      fields: {outcome: denied, error_code: invalid_argument}
       contains: {metric_names: "truncated 5 items"}
       absent_text: ["m21", "m25"]
 
   - id: audit_get_metric_detail_name_masked
     question: "(E5) get_metric_detail の未定義の指標名は lookup と metric_names の両方でマスク"
     tags: [e5, audit, masking]
+    note: >
+      P3（#15）で引数の JSON Schema 検証が意味層より前に入り、この入力は意味層に届く前に
+      invalid_argument で拒否されるようになった（名前の文字種）。このケースが見るのは監査のマスク・上限で、
+      それは検証の前に控えるので変わらない。
     call:
       tool: get_metric_detail
       args: {metric: "hanako@example.com"}
     expect:
       type: audit_record
       result_ok: false
-      fields: {outcome: denied, error_code: semantic_error, lookup: "[email]", metric_names: ["[email]"]}
+      fields: {outcome: denied, error_code: invalid_argument, lookup: "[email]", metric_names: ["[email]"]}
       absent_text: ["hanako@example.com"]
 
   # ---- 引数の型違いは denied / invalid_argument（internal_error にしない） ----
