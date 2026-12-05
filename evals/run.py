@@ -312,6 +312,10 @@ class Runner:
                 have = (result.get("screening") or {}).get(key)
                 if have != want:
                     return False, f"戻り値 screening.{key}={have!r}（期待 {want!r}）"
+            if "max_duration_ms" in exp:
+                took = rows[-1].get("duration_ms")
+                if not isinstance(took, (int, float)) or took > exp["max_duration_ms"]:
+                    return False, f"監査 duration_ms={took!r}（期待 {exp['max_duration_ms']} 以下）"
             if exp.get("no_screening_key") and "screening" in result:
                 return False, f"書き換えが無いのに screening が付いている: {result['screening']}"
             return True, f"screened={got} screening={result.get('screening', {}).get('masked', 0)}/{result.get('screening', {}).get('truncated_cells', 0)} row_count={result.get('row_count')}"
