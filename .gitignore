@@ -8,6 +8,9 @@ dbt/.user.yml
 warehouse/*.duckdb
 warehouse/*.duckdb.wal
 warehouse/audit.jsonl
+warehouse/agent/
+warehouse/prod/
+audit/
 
 # seeds (生成物)
 dbt/seeds/*.csv

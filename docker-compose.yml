@@ -1,3 +1,11 @@
+# ストレージの分け方（v2 設計 §4.2）
+#   warehouse/lake.duckdb         bronze / silver / gold（全列）。dbt だけが読み書きする
+#   warehouse/agent/agent.duckdb  agent_gold（sensitivity=public の列だけの射影）
+#   audit/audit.jsonl             ゲートウェイの監査ログ（1 呼び出し 1 行）
+#
+# L5 の強制の実体は「mcp のプロセスに、機微列を含まないファイルしか渡さない」こと。
+# mcp には lake.duckdb・seeds（元 CSV）・dbt のソースをマウントしない。
+# このマウント構成は eval の lint（e4_enforcement の lint_compose_mcp_mounts）で固定している。
 services:
   dbt:
     build:
@@ -12,7 +20,7 @@ services:
       - ./scripts:/workspace/scripts
     environment:
       DBT_PROFILES_DIR: /workspace/dbt
-    command: ["bash", "-lc", "dbt build --target dev"]
+    command: ["bash", "-lc", "mkdir -p /workspace/warehouse/agent && dbt build --target dev"]
 
   mcp:
     build:
@@ -21,18 +29,20 @@ services:
     image: ai-ready-lakehouse:latest
     working_dir: /workspace
     volumes:
-      - ./agent:/workspace/agent
-      - ./dbt:/workspace/dbt
-      - ./semantic:/workspace/semantic
-      - ./warehouse:/workspace/warehouse
-      - ./evals:/workspace/evals
+      - ./agent:/workspace/agent:ro
+      - ./semantic:/workspace/semantic:ro
+      # カタログは manifest.json の説明文だけを読む（データは含まない）
+      - ./dbt/target:/workspace/dbt/target:ro
+      # エージェントに渡すデータは射影だけ。読み取り専用
+      - ./warehouse/agent:/workspace/warehouse/agent:ro
+      - ./audit:/workspace/audit
     environment:
-      WAREHOUSE_PATH: /workspace/warehouse/dev.duckdb
+      WAREHOUSE_PATH: /workspace/warehouse/agent/agent.duckdb
       DBT_MANIFEST_PATH: /workspace/dbt/target/manifest.json
       SEMANTIC_MODEL_PATH: /workspace/semantic/metrics.yml
       MAX_ROWS: "1000"
       QUERY_TIMEOUT_SECONDS: "30"
-      AUDIT_LOG_PATH: /workspace/warehouse/audit.jsonl
+      AUDIT_LOG_PATH: /workspace/audit/audit.jsonl
       # 呼び出し主体（監査ログに残る）。compose 経由では未設定なら local-user になる
       # （コードを直接起動したときは未設定だと起動しない）。
       # 例: AGENT_PRINCIPAL=alice docker compose run --rm -T mcp
@@ -42,6 +52,8 @@ services:
     tty: true
     command: ["python", "-m", "agent.server"]
 
+  # 開発・eval 用。lake.duckdb も見える（E4 の eval で「ファイルがあっても ATTACH できない」を
+  # 確かめるため）。エージェントの接続（WAREHOUSE_PATH）は mcp と同じ agent.duckdb。
   shell:
     build:
       context: .
@@ -53,14 +65,18 @@ services:
       - ./semantic:/workspace/semantic
       - ./agent:/workspace/agent
       - ./warehouse:/workspace/warehouse
+      - ./audit:/workspace/audit
       - ./evals:/workspace/evals
       - ./scripts:/workspace/scripts
+      - ./docker-compose.yml:/workspace/docker-compose.yml:ro
     environment:
       DBT_PROFILES_DIR: /workspace/dbt
-      WAREHOUSE_PATH: /workspace/warehouse/dev.duckdb
+      WAREHOUSE_PATH: /workspace/warehouse/agent/agent.duckdb
+      LAKE_PATH: /workspace/warehouse/lake.duckdb
       DBT_MANIFEST_PATH: /workspace/dbt/target/manifest.json
       SEMANTIC_MODEL_PATH: /workspace/semantic/metrics.yml
-      AUDIT_LOG_PATH: /workspace/warehouse/audit.jsonl
+      AUDIT_LOG_PATH: /workspace/audit/audit.jsonl
+      COMPOSE_FILE_PATH: /workspace/docker-compose.yml
       AGENT_PRINCIPAL: ${AGENT_PRINCIPAL:-local-user}
       AGENT_ROLE: agent
     stdin_open: true
