@@ -168,6 +168,9 @@ class Runner:
                 return False, f"error_code={got!r}, ok={result.get('ok')}（期待 {exp['code']!r}）"
             if exp.get("no_rows") and ("rows" in result or "metrics" in result or "results" in result):
                 return False, "エラーなのに結果データが返っている"
+            for text in exp.get("error_absent_text") or []:
+                if text in str(result.get("error")):
+                    return False, f"エラー文に {text!r} が含まれる（内部情報の露出）"
             return True, f"{got}: {str(result.get('error'))[:80]}"
 
         if t == "audit_record":

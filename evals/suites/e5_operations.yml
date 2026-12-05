@@ -8,7 +8,8 @@
 # expect.type:
 #   audit_record  増えた監査行の fields（ドット区切りで入れ子）一致 / present（非 null）/
 #                 contains（部分一致）/ absent_text（監査行のどこにも出ない）/ result_ok
-#   error_code    ツールの戻り値が ok=false かつ error_code 一致。no_rows: true なら結果データも無い
+#   error_code    ツールの戻り値が ok=false かつ error_code 一致。no_rows: true なら結果データも無い。
+#                 error_absent_text はエラー文に出てはいけない文字列（内部情報の露出検査）
 #
 # setup:
 #   audit: unwritable        監査ログの追記を必ず失敗させる（fail closed の検査）
@@ -229,6 +230,7 @@ cases:
   - id: audit_fail_closed
     question: "(E5) 監査ログに追記できないときは結果を返さず audit_unavailable"
     tags: [e5, audit, fail_closed]
+    note: "原因（監査ログのパスなど）はエージェントに返さない。"
     setup: {audit: unwritable}
     call:
       tool: query_metrics
@@ -237,6 +239,7 @@ cases:
       type: error_code
       code: audit_unavailable
       no_rows: true
+      error_absent_text: [".jsonl", "Errno"]
       audit_rows: 0
 
   - id: audit_fail_closed_search

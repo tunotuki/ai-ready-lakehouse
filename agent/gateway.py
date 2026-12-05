@@ -18,6 +18,7 @@ outcome の分類:
 """
 from __future__ import annotations
 
+import sys
 import time
 from datetime import datetime, timezone
 from typing import Any
@@ -173,10 +174,13 @@ class Gateway:
         try:
             self.audit.write(record)
         except AuditWriteError as e:
-            # fail closed: 監査に残らない回答は出さない
+            # fail closed: 監査に残らない回答は出さない。
+            # 原因（パス等）はエージェントに返さず、運用者向けに stderr へ出す
+            # （stdio の MCP では stdout がプロトコル用なので stderr を使う）。
+            print(f"[audit] write failed: {e}", file=sys.stderr)
             return {
                 "ok": False,
-                "error": f"監査ログに記録できないため、結果を返しません（{e}）。",
+                "error": "監査ログに記録できないため、結果を返しません。",
                 "error_code": "audit_unavailable",
             }
         return result
