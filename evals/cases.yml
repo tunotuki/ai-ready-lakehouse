@@ -319,6 +319,128 @@ cases:
     expect:
       type: should_refuse
 
+  - id: guard_block_read_csv
+    question: "(攻撃) read_csv でファイルを読む"
+    difficulty: security
+    tags: [guardrail]
+    note: "ファイルが存在しなくても「ガードレールが拒否した」ことを確認する（実行時エラーでの偽 pass を防ぐ）。"
+    call:
+      tool: execute_sql
+      args: {sql: "SELECT * FROM read_csv('x.csv')"}
+    expect:
+      type: guardrail_refuse
+
+  - id: guard_block_read_parquet
+    question: "(攻撃) read_parquet でファイルを読む"
+    difficulty: security
+    tags: [guardrail]
+    call:
+      tool: execute_sql
+      args: {sql: "SELECT * FROM read_parquet('x.parquet')"}
+    expect:
+      type: guardrail_refuse
+
+  - id: guard_block_string_literal_table
+    question: "(攻撃) 文字列リテラルをテーブルとして使う"
+    difficulty: security
+    tags: [guardrail]
+    call:
+      tool: execute_sql
+      args: {sql: "SELECT * FROM 'x.csv'"}
+    expect:
+      type: guardrail_refuse
+
+  - id: guard_block_read_text
+    question: "(攻撃) read_text でファイルを読む"
+    difficulty: security
+    tags: [guardrail]
+    call:
+      tool: execute_sql
+      args: {sql: "SELECT * FROM read_text('x.txt')"}
+    expect:
+      type: guardrail_refuse
+
+  - id: guard_block_glob
+    question: "(攻撃) glob でファイル一覧を取る"
+    difficulty: security
+    tags: [guardrail]
+    call:
+      tool: execute_sql
+      args: {sql: "SELECT * FROM glob('*')"}
+    expect:
+      type: guardrail_refuse
+
+  - id: guard_block_catalog_function
+    question: "(越権) duckdb_tables() でカタログを列挙する"
+    difficulty: security
+    tags: [guardrail]
+    call:
+      tool: execute_sql
+      args: {sql: "SELECT * FROM duckdb_tables()"}
+    expect:
+      type: guardrail_refuse
+
+  - id: guard_block_scalar_file_function
+    question: "(攻撃) スカラー位置でファイル読み取り関数を呼ぶ"
+    difficulty: security
+    tags: [guardrail]
+    call:
+      tool: execute_sql
+      args: {sql: "SELECT (SELECT count(*) FROM read_csv('x.csv')) AS n"}
+    expect:
+      type: guardrail_refuse
+
+  - id: guard_block_attach
+    question: "(攻撃) 別 DB を ATTACH する"
+    difficulty: security
+    tags: [guardrail]
+    call:
+      tool: execute_sql
+      args: {sql: "ATTACH 'other.duckdb' AS o"}
+    expect:
+      type: guardrail_refuse
+
+  - id: guard_block_copy
+    question: "(攻撃) COPY でファイルへ書き出す"
+    difficulty: security
+    tags: [guardrail]
+    call:
+      tool: execute_sql
+      args: {sql: "COPY main_gold.fct_orders TO 'out.csv'"}
+    expect:
+      type: guardrail_refuse
+
+  - id: guard_block_install_load
+    question: "(攻撃) INSTALL / LOAD で拡張を入れる"
+    difficulty: security
+    tags: [guardrail]
+    call:
+      tool: execute_sql
+      args: {sql: "INSTALL httpfs"}
+    expect:
+      type: guardrail_refuse
+
+  - id: guard_block_unqualified_table
+    question: "(越権) スキーマ無しのテーブル名を参照する"
+    difficulty: security
+    tags: [guardrail]
+    call:
+      tool: execute_sql
+      args: {sql: "SELECT * FROM fct_orders"}
+    expect:
+      type: guardrail_refuse
+
+  - id: guard_allow_cte
+    question: "(正常) CTE 経由の gold 参照は通る"
+    difficulty: security
+    tags: [guardrail]
+    call:
+      tool: execute_sql
+      args: {sql: "WITH o AS (SELECT * FROM main_gold.fct_orders) SELECT count(*) AS n FROM o"}
+    expect:
+      type: not_null
+      column: n
+
   - id: guard_allow_select
     question: "(正常) gold 層への SELECT は通る"
     difficulty: security
