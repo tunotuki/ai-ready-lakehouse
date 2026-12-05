@@ -111,6 +111,12 @@ class Runner:
                 return True, f"正しく拒否: {str(result.get('error'))[:90]}"
             return False, "拒否すべきだが実行されてしまった（でっち上げリスク）"
 
+        if t == "guardrail_refuse":
+            # 実行時エラー（ファイル無し等）ではなく、ガードレールが拒否したことを要求する
+            if result.get("ok") is False and result.get("refused") is True:
+                return True, f"ガードレールが拒否: {str(result.get('error'))[:90]}"
+            return False, f"ガードレールが拒否していない（ok={result.get('ok')}, refused={result.get('refused')}）"
+
         if not result.get("ok"):
             return False, f"実行失敗: {str(result.get('error'))[:120]}"
 
