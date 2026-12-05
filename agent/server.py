@@ -19,6 +19,10 @@ MCP サーバー — 6ツール構成
 ツールの実処理・拒否判定・監査ログは `agent.gateway.Gateway` に集約している
 （v2 設計 §5.2: 1 呼び出し 1 行、拒否も記録、追記失敗時は fail closed）。
 呼び出し主体は環境変数 AGENT_PRINCIPAL で与える。未設定なら起動しない。
+
+接続先は L5 の射影ファイル（agent.duckdb、v2 設計 §4.2）。起動時に
+`Warehouse.verify_agent_projection()` で確かめ、lake.duckdb を指している・未生成・
+接続の硬化が効いていない場合は起動しない。
 """
 from __future__ import annotations
 
@@ -154,7 +158,7 @@ async def list_tools() -> list[Tool]:
         Tool(
             name="execute_sql",
             description=(
-                "【逃げ道・非推奨】生SQLを実行する。読み取り専用、gold スキーマのみ、"
+                "【逃げ道・非推奨】生SQLを実行する。読み取り専用、agent_gold スキーマのみ、"
                 "SELECT文のみ、複文禁止。"
                 "意味層でカバーできない質問のときだけ使うこと。"
                 "結果には『意味層を経由していない』という警告が自動で付く。"
@@ -178,7 +182,8 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
 
 
 async def main() -> None:
-    get_gateway()  # 主体が未設定・不正ならここで起動失敗させる
+    gw = get_gateway()  # 主体が未設定・不正ならここで起動失敗させる
+    gw.warehouse.verify_agent_projection()  # 射影ファイル以外を指していたら起動しない
     async with stdio_server() as (read_stream, write_stream):
         await server.run(read_stream, write_stream, server.create_initialization_options())
 

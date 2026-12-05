@@ -18,6 +18,8 @@ from typing import Any
 
 import yaml
 
+from agent.projection import AGENT_SCHEMA
+
 SEMANTIC_MODEL_PATH = os.environ.get(
     "SEMANTIC_MODEL_PATH", "/workspace/semantic/metrics.yml"
 )
@@ -25,6 +27,31 @@ SEMANTIC_MODEL_PATH = os.environ.get(
 
 class SemanticError(Exception):
     """意味層で解決できない要求。LLM にそのまま返して軌道修正させる。"""
+
+
+class SemanticModelError(Exception):
+    """metrics.yml そのものの誤り（lint 違反）。読み込み時に失敗させる（起動しない）。"""
+
+
+# 意味層が組む SQL が参照してよい表の形: agent_gold.<識別子>（v2 設計 §4.2 の 6）。
+# 意味層の SQL はガードレールを通らないので、参照先はここで縛る。main_gold.* などを
+# 指していたら、agent.duckdb には存在しないので実行時にも失敗するが、それより前に
+# 読み込み時に止める。
+_AGENT_TABLE_RE = re.compile(rf"{AGENT_SCHEMA}\.[A-Za-z_][A-Za-z0-9_]*")
+
+
+def lint_source_tables(raw: dict[str, Any]) -> list[str]:
+    """sources / joins の table: が agent_gold.<表> 以外を指している箇所の一覧。"""
+    problems: list[str] = []
+    for sname, cfg in (raw.get("sources") or {}).items():
+        table = (cfg or {}).get("table")
+        if not isinstance(table, str) or not _AGENT_TABLE_RE.fullmatch(table):
+            problems.append(f"sources.{sname}.table={table!r}")
+        for jname, j in ((cfg or {}).get("joins") or {}).items():
+            jtable = (j or {}).get("table")
+            if not isinstance(jtable, str) or not _AGENT_TABLE_RE.fullmatch(jtable):
+                problems.append(f"sources.{sname}.joins.{jname}.table={jtable!r}")
+    return problems
 
 
 _ISO_DATE_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
@@ -82,6 +109,12 @@ class SemanticLayer:
     def __init__(self, path: str = SEMANTIC_MODEL_PATH):
         with open(path, encoding="utf-8") as f:
             raw = yaml.safe_load(f)
+
+        problems = lint_source_tables(raw)
+        if problems:
+            raise SemanticModelError(
+                f"metrics.yml の table: は {AGENT_SCHEMA}.<表> だけを指せます: {problems}"
+            )
 
         self.sources: dict[str, Source] = {
             name: Source(name=name, **cfg) for name, cfg in raw["sources"].items()

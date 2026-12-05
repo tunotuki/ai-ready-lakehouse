@@ -10,6 +10,14 @@
 dbt の manifest.json から description を読むので、
 「YAML に書いた説明文がそのまま LLM に届く」構造になっている。
 つまり §4 のメタデータ整備が、そのまま精度に効く経路。
+
+L5（v2 設計 §4.2）:
+  説明文の正本は gold（_gold__models.yml）だが、エージェントが実際に問い合わせられるのは
+  agent.duckdb の射影（agent_gold.<表>）だけなので、表名は agent_gold で返す。
+  射影が manifest に無い gold の表は載せない（載せても問い合わせられないため）。
+  各列には sensitivity（public / restricted / pii。未指定は restricted）を付け、
+  表の contains_pii は列から導出する（YAML に手書きしない）。
+  機微列の「見えるが読めない」の表現（queryable）は P5。
 """
 from __future__ import annotations
 
@@ -17,12 +25,21 @@ import json
 import os
 from typing import Any
 
+from agent.projection import AGENT_SCHEMA, agent_table, column_sensitivity
+
 DBT_MANIFEST_PATH = os.environ.get(
     "DBT_MANIFEST_PATH", "/workspace/dbt/target/manifest.json"
 )
 
 # エージェントに見せる層（gold のみ。bronze/silver は隠す）
 EXPOSED_SCHEMAS = {"gold"}
+
+
+def _column_meta(cinfo: dict[str, Any]) -> dict[str, Any]:
+    """列の meta。dbt は列直下の meta と config.meta のどちらにも置けるので両方見る。"""
+    meta = dict((cinfo.get("config") or {}).get("meta") or {})
+    meta.update(cinfo.get("meta") or {})
+    return meta
 
 
 class Catalog:
@@ -39,35 +56,48 @@ class Catalog:
         with open(self.manifest_path, encoding="utf-8") as f:
             manifest = json.load(f)
 
+        nodes = [n for n in manifest.get("nodes", {}).values() if n.get("resource_type") == "model"]
+        # 射影が存在する表（agent_gold の alias）
+        projected = {
+            n.get("alias") or n.get("name")
+            for n in nodes
+            if n.get("schema") == AGENT_SCHEMA
+        }
+
         models: dict[str, dict[str, Any]] = {}
-        for node in manifest.get("nodes", {}).values():
-            if node.get("resource_type") != "model":
-                continue
+        for node in nodes:
             schema = node.get("schema", "")
+            if schema == AGENT_SCHEMA:
+                continue  # 射影そのもの。説明は gold 側を使う
             # dbt は schema を "main_gold" のように prefix 付きで作ることがある
             leaf_schema = schema.split("_")[-1] if schema else ""
             if leaf_schema not in EXPOSED_SCHEMAS:
                 continue
 
             name = node["name"]
+            if name not in projected:
+                continue
             meta = (node.get("config") or {}).get("meta") or {}
+            columns = {
+                cname: {
+                    "name": cname,
+                    "type": cinfo.get("data_type"),
+                    "description": (cinfo.get("description") or "").strip(),
+                    "sensitivity": column_sensitivity(_column_meta(cinfo)),
+                }
+                for cname, cinfo in (node.get("columns") or {}).items()
+            }
             models[name] = {
                 "name": name,
-                "schema": schema,
-                "qualified_name": f"{schema}.{name}",
+                "schema": AGENT_SCHEMA,
+                "qualified_name": agent_table(name),
                 "description": (node.get("description") or "").strip(),
                 "grain": meta.get("grain"),
                 "owner": meta.get("owner"),
                 "freshness_sla_hours": meta.get("freshness_sla_hours"),
-                "contains_pii": meta.get("contains_pii", False),
-                "columns": {
-                    cname: {
-                        "name": cname,
-                        "type": cinfo.get("data_type"),
-                        "description": (cinfo.get("description") or "").strip(),
-                    }
-                    for cname, cinfo in (node.get("columns") or {}).items()
-                },
+                # 列から導出する（手書きしない）
+                "contains_pii": any(col["sensitivity"] == "pii" for col in columns.values()),
+                "columns": columns,
             }
         self._models = models
 
@@ -141,6 +171,7 @@ class Catalog:
                     "name": c["name"],
                     "type": c["type"],
                     "description": " ".join(c["description"].split()),
+                    "sensitivity": c["sensitivity"],
                 }
                 for c in m["columns"].values()
             ],

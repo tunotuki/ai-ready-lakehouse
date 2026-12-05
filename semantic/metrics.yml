@@ -16,28 +16,32 @@ version: 1
 
 # ---------------------------------------------------------------------------
 # データソース: メトリクスが乗る土台のテーブル
+#
+# table: は agent_gold.<表> だけ（L5 の射影。v2 設計 §4.2）。main_gold.* などを書くと
+# agent/semantic.py が読み込み時に失敗する。射影に無い列（sensitivity が public でない列）は
+# expr / filters / condition に書いても実行時に存在しない。
 # ---------------------------------------------------------------------------
 sources:
 
   orders:
-    table: main_gold.fct_orders
+    table: agent_gold.fct_orders
     description: "注文ファクト。grain = 1注文。"
     primary_key: order_id
     time_column: order_date
     joins:
       customers:
-        table: main_gold.dim_customers
+        table: agent_gold.dim_customers
         condition: "orders.customer_id = customers.customer_id"
         type: left
 
   order_items:
-    table: main_gold.fct_order_items
+    table: agent_gold.fct_order_items
     description: "注文明細ファクト。grain = 1注文の1商品。"
     primary_key: order_item_id
     time_column: order_date
     joins:
       products:
-        table: main_gold.dim_products
+        table: agent_gold.dim_products
         condition: "order_items.product_id = products.product_id"
         type: left
 

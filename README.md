@@ -33,7 +33,9 @@ SQLを読めない利用者はこれを検出できない。これが「静か�
 ```
 ソース(CSV) → dlt相当 → DuckDB
                 ↓ dbt
-        bronze → silver → gold      ← メタデータ(grain/落とし穴)をYAMLに記述
+        bronze → silver → gold      ← メタデータ(grain/落とし穴/列の sensitivity)をYAMLに記述
+          (lake.duckdb)   ↓ dbt が public 列だけを射影
+                    agent_gold      ← agent.duckdb。エージェントに渡るのはこのファイルだけ（L5）
                 ↓
         意味層 (semantic/metrics.yml) ← 指標定義。Git管理、PRレビュー対象
                 ↓ 決定論的SQL生成
@@ -56,7 +58,8 @@ python scripts/generate_seed_data.py
 # 2. イメージビルド
 docker compose build
 
-# 3. dbt パイプライン実行（seed → bronze → silver → gold → テスト）
+# 3. dbt パイプライン実行（seed → bronze → silver → gold → agent_gold 射影 → テスト）
+#    warehouse/lake.duckdb（全層）と warehouse/agent/agent.duckdb（エージェント向け射影）ができる
 docker compose run --rm dbt
 
 # 4. eval 実行
@@ -74,6 +77,8 @@ docker compose run --rm shell python -m evals.run
     metadata             3/3
     ...
 ```
+
+v1 時代の `warehouse/dev.duckdb` と `warehouse/audit.jsonl` が残っていたら、もう使われない（削除してよい）。
 
 ### 対話的に試す
 
@@ -180,19 +185,53 @@ dbt自身が「大規模では非現実的」と認めている。
 
 | 層 | 実装 |
 |---|---|
-| 層1: 接続 | `duckdb.connect(read_only=True)` |
+| 層1: 接続（L5 = 強制の境界） | 機微列を持たない `agent.duckdb` だけを開く。`read_only` + `enable_external_access=false` + `lock_configuration=true` + `memory_limit` / `threads`（`agent/warehouse.py`） |
 | 層2: 実行時制限 | 行数1000・セッション100クエリ・LIMIT強制付与 |
-| 層3: AST検査 | `sqlglot` で構文解析（`agent/guardrails.py`） |
+| 層3: AST検査（多層防御） | `sqlglot` で構文解析（`agent/guardrails.py`） |
+
+#### 層1: L5 の射影と接続の硬化（[v2 設計 §4](docs/design/v2-ontology-reflection.md)、Issue #13）
+
+DuckDB にはロール / GRANT が無いので、「同じ SQL でも主体で結果が変わる」は作れない。
+代わりに **エージェントのプロセスに、機微列を含まないファイルしか渡さない** で強制する。
+
+```
+warehouse/lake.duckdb         bronze / silver / gold（全列）。dbt だけが読み書き。エージェントには渡さない
+warehouse/agent/agent.duckdb  agent_gold.<表>。gold の sensitivity=public の列だけ（dbt が生成）
+```
+
+- `dbt/models/gold/_gold__models.yml` の**全列**に `meta: {sensitivity: public | restricted | pii}` を書く。
+  未指定・不明な値は `restricted`（安全側）。表の `contains_pii` は手書きせず、カタログが列から導出する。
+- `dbt/macros/agent_projection.sql` が `public` の列だけを選ぶ SELECT を組み、`dbt/models/agent/` が
+  `agent.duckdb` の `agent_gold` に物理テーブルとして出す（ビューにしない。ベーステーブルが同じファイルに
+  あると、1 つの検査漏れで全列が読めるため）。列を `public` にする = エージェントに実データが渡る、なので PR で必ず見る。
+- ラベルの付け間違いへの 2 本目の柵: `dbt_project.yml` の `vars.agent_projection_denylist`（`customer_name` / `email`）の列は、
+  ラベルが `public` でもマクロが生成を拒否する（`dbt build` はテストより先に射影を書くため、テストで気づくだけでは
+  機微列が一度 `agent.duckdb` に書かれてしまう。生成時に止めれば射影は前回の版のまま残る）。
+- dbt test（`dbt/tests/assert_*`）: 射影の列が gold の public 列と一致する / `customer_name`・`email` が無い
+  （上の禁止リストで、ラベルとは独立に検査）/ 行数が gold と同じ / gold の全列に description と sensitivity がある。
+- `docker-compose.yml` の `mcp` は `warehouse/agent/`（読み取り専用）と `audit/` だけをマウントする。
+  `lake.duckdb`・seeds の CSV・dbt のソースは渡さない（eval の lint で固定）。
+- 接続は上の設定を**接続を開くときの config で一度に**与える。AST をすり抜けた SQL でも、
+  `read_csv` / `FROM 'x.csv'` / `read_text` / `glob` / http(s) / `COPY TO` / `ATTACH 'lake.duckdb'` /
+  `INSTALL` / `LOAD` は DuckDB が `Permission Error` で拒否し、`SET` / `RESET` で設定を戻すこともできない。
+- MCP サーバーは起動時に接続先を検査し、`agent_gold` 以外のスキーマがある（= `lake.duckdb` を指している）・
+  未生成・硬化が効いていない場合は起動しない。
+- `semantic/metrics.yml` の `table:` は `agent_gold.<表>` だけ。他を指すと読み込みで失敗する。
+
+限界（正直に）: ロールは `agent` の 1 つだけで、本人ごとの出し分けはしない（ロール別の射影ファイルは P7）。
+`duckdb_tables()` などのメタ情報は読めるが、見えるのは `agent_gold` の構造だけ。
+この境界は「コンテナのマウントが正しい」ことに依存する（マウントを変えれば崩れる）。
 
 層3が弾くもの:
 - SELECT以外のステートメント
 - **複文**（`SELECT 1; DROP TABLE x`）
 - **トランザクション制御**（`ROLLBACK` で読み取り専用を回避する攻撃 — postgres-mcp が pglast で対策しているのと同じパターン）
-- bronze/silver/raw へのアクセス（gold 層のみ許可）
-- **gold スキーマ以外のテーブル参照**（許可リスト方式）。参照できるのは `gold` スキーマの識別子テーブル（`main_gold.fct_orders` など）と、同一クエリ内の CTE だけ。テーブル関数（`read_csv` / `read_parquet` / `glob` / `duckdb_tables()` など）、文字列リテラルやファイルパス風の名前（`'x.csv'`）、スキーマ無しの名前、catalog 修飾は、名前を列挙しなくてもすべて拒否される
+- bronze/silver/raw へのアクセス（`agent_gold` のみ許可）
+- **`agent_gold` スキーマ以外のテーブル参照**（許可リスト方式、完全一致）。参照できるのは `agent_gold` スキーマの識別子テーブル（`agent_gold.fct_orders` など）と、同一クエリ内の CTE だけ。テーブル関数（`read_csv` / `read_parquet` / `glob` / `duckdb_tables()` など）、文字列リテラルやファイルパス風の名前（`'x.csv'`）、スキーマ無しの名前、catalog 修飾は、名前を列挙しなくてもすべて拒否される
 - ファイル読み取り関数のスカラー位置での呼び出し（名前ベースの補助的な検査。`read_*` / `duckdb_*` / `pragma_*` など）
 
-層3は多層防御の一枚で、単独の境界ではない。接続側の硬化（外部アクセスの無効化と設定のロック）は [v2 設計](docs/design/v2-ontology-reflection.md) の P2 で扱う。
+層3は多層防御の一枚で、単独の境界ではない。境界は層1（L5 の射影と接続の硬化）が担う。
+層3をすり抜けた場合に接続側が何を拒否するかは、eval の `e4_enforcement` がガードレールを通さずに確かめている。
 
 **「プロンプトで禁止する」はアクセス制御にならない。** 必ずコードで強制する。
 
@@ -212,9 +251,13 @@ v2 の軸別ケースは `evals/suites/<axis>.yml` に置く（既定の実行�
 ```bash
 docker compose run --rm shell python -m evals.run --suite all            # core + 全スイート
 docker compose run --rm shell python -m evals.run --suite e5_operations  # 運用軸（監査・主体）
+docker compose run --rm shell python -m evals.run --suite e4_enforcement # 強制（L5 の射影・接続の硬化）
+docker compose run --rm shell python -m evals.run --suite e1_metadata    # メタデータ（description・sensitivity）
 ```
 
 ランナーは全ケースで「1 呼び出しにつき監査行がちょうど 1 行増える」も検査する。
+ケースはツール呼び出し（`call:`）のほか、エージェントの接続に AST を通さず SQL を直接投げる `connection:`
+（DuckDB 自身の拒否を見る）と、設定・生成物を検査する `lint:`（`evals/lints.py`）がある。この 2 つは監査行を増やさない。
 
 特に重要なカテゴリ:
 
@@ -239,7 +282,7 @@ docker compose run --rm shell python -m evals.run --suite e5_operations  # 運�
 
 ### 8. 監査ログ
 
-ツール呼び出しの唯一の入口 `agent/gateway.py` が、**1 呼び出しにつき 1 行** `warehouse/audit.jsonl` に書く
+ツール呼び出しの唯一の入口 `agent/gateway.py` が、**1 呼び出しにつき 1 行** `audit/audit.jsonl` に書く
 （[v2 設計 §5.2](docs/design/v2-ontology-reflection.md)）。MCP サーバーも eval ランナーも同じゲートウェイを通る。
 
 - 成功（`ok`）だけでなく、**拒否（`denied`）も失敗（`error`）も残る**。ガードレール違反・未定義の指標・クォータ超過・引数の誤り・不明なツール名も 1 行。
@@ -287,13 +330,18 @@ evalはこれらを検出できることを確認している。
 ```
 ├── docker/              Dockerfile, requirements.txt
 ├── docker-compose.yml   dbt / mcp / shell の3サービス
-├── scripts/             サンプルデータ生成
+├── scripts/             サンプルデータ生成、射影の指紋（projection_fingerprint.py）
 ├── dbt/
 │   ├── models/
 │   │   ├── bronze/      ソースの忠実な写し（変換しない）
 │   │   ├── silver/      クレンジング・命名統一
-│   │   └── gold/        スタースキーマ + メタデータYAML
+│   │   ├── gold/        スタースキーマ + メタデータYAML（列の sensitivity を含む）
+│   │   └── agent/       L5 射影（agent.duckdb の agent_gold。public 列だけ）
+│   ├── macros/          射影の生成（agent_projection）、スキーマ名
+│   ├── tests/           射影の検査（singular test）
 │   └── seeds/           生成されたCSV
+├── warehouse/           lake.duckdb（全層）、agent/agent.duckdb（射影）。生成物
+├── audit/               audit.jsonl（監査ログ）。生成物
 ├── semantic/
 │   └── metrics.yml      ★指標定義（Git管理・PRレビュー対象）
 ├── agent/
@@ -304,10 +352,12 @@ evalはこれらを検出できることを確認している。
 │   ├── semantic.py      決定論的SQL生成エンジン
 │   ├── guardrails.py    AST検査（層3）
 │   ├── catalog.py       段階的開示
-│   └── warehouse.py     接続・実行時制限
+│   ├── projection.py    L5 の定数（agent_gold、sensitivity の語彙）
+│   └── warehouse.py     接続（射影 + 硬化）・実行時制限
 └── evals/
     ├── cases.yml        44問（core）
-    ├── suites/          v2 の軸別ケース（e5_operations.yml など）
+    ├── suites/          v2 の軸別ケース（e1_metadata / e4_enforcement / e5_operations）
+    ├── lints.py         lint ケースの検査
     └── run.py           CI で回せるランナー
 ```
 
@@ -321,8 +371,8 @@ evalはこれらを検出できることを確認している。
 |---|---|
 | DuckDB ファイル | Iceberg on R2/S3 + マネージドDWH |
 | CSV seed | dlt によるソース連携 |
-| 単一DB | エージェント用／分析用ウェアハウス分離 |
-| `read_only=True` | DBロール + 行レベルセキュリティ |
+| `lake.duckdb` / `agent.duckdb` のファイル分離 | エージェント用／分析用ウェアハウス分離 |
+| 射影ファイル + `read_only` + 外部アクセス無効 | DBロール + 列レベル（ポリシータグ等）+ 行レベルセキュリティ |
 | セッション内カウンタ | 実際のコスト上限（スキャンバイト等） |
 
 ### そのまま使えるもの
@@ -350,6 +400,9 @@ evalはこれらを検出できることを確認している。
 - **LLMを実際に繋いだ評価はしていない。** evalはツール層を直接叩いている。
   「LLMが正しいツールを選べるか」は別途測る必要がある。
 - スキーマ名が `main_gold` になるのは dbt-duckdb の仕様。他アダプタでは変わる。
+  射影の `agent_gold` は `dbt/macros/generate_schema_name.sql` で接頭辞を外している。
+- **L5 の境界はコンテナのマウントに依存する。** DuckDB にロールが無いため、ファイルを渡さないことで強制している。
+  `shell` サービス（開発・eval 用）には `lake.duckdb` も見える。エージェントとして動くのは `mcp` サービスだけ。
 
 ---
 
@@ -393,7 +446,8 @@ PR ごとに dbt ビルド + eval が走り、結果が artifact として残る
 | [#2](https://github.com/tunotuki/ai-ready-lakehouse/issues/2) | ベクトル検索の追加（ハイブリッド検索まで） | 条件付き保留 |
 | [#3](https://github.com/tunotuki/ai-ready-lakehouse/issues/3) | グラフの採用判断 | 見送り（条件を明記） |
 | [#4](https://github.com/tunotuki/ai-ready-lakehouse/issues/4) | v2 設計: オントロジー検証結果の反映（[設計文書](docs/design/v2-ontology-reflection.md)） | 設計レビュー待ち |
-| [#5](https://github.com/tunotuki/ai-ready-lakehouse/issues/5) | guardrails のファイル読み取りすり抜け | 修正済み（許可リスト方式。接続側の硬化は P2） |
+| [#5](https://github.com/tunotuki/ai-ready-lakehouse/issues/5) | guardrails のファイル読み取りすり抜け | 修正済み（許可リスト方式。接続側の硬化は #13） |
+| [#13](https://github.com/tunotuki/ai-ready-lakehouse/issues/13) | P2: L5 強制（列の sensitivity・射影生成・agent.duckdb 分離・接続硬化） | 実装済み |
 
 方針: **リレーショナル + 意味層を幹とする。** ベクトルとグラフは、
 実際にその種類の質問が発生してから追加する。

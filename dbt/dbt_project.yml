@@ -14,6 +14,14 @@ clean-targets:
   - "target"
   - "dbt_packages"
 
+vars:
+  # L5: どの sensitivity が付いていても射影に載せない列名（v2 設計 §4.2）。
+  # ラベルの付け間違い（例: email を public にする）を、生成時に止める 2 本目の柵。
+  # agent_projection マクロはこの列を選ぶと失敗し（射影は前回の安全な版のまま残る）、
+  # dbt test assert_agent_projection_no_pii_columns も同じ一覧で agent.duckdb を検査する。
+  # 機微列を増やしたら、ここにも足すこと。
+  agent_projection_denylist: ['customer_name', 'email']
+
 models:
   ai_ready_lakehouse:
     bronze:
@@ -25,6 +33,13 @@ models:
     gold:
       +materialized: table
       +schema: gold
+    # L5 射影（v2 設計 §4.2）。agent.duckdb（profiles.yml の attach で alias: agent）の
+    # agent_gold スキーマに物理テーブルで出す。スキーマ名は macros/generate_schema_name.sql
+    # により接頭辞なしの agent_gold になる。
+    agent:
+      +materialized: table
+      +database: agent
+      +schema: agent_gold
 
 seeds:
   ai_ready_lakehouse:

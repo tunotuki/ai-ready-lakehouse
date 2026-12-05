@@ -22,7 +22,7 @@ import os
 import re
 from typing import Any, Iterable
 
-AUDIT_LOG_PATH = os.environ.get("AUDIT_LOG_PATH", "/workspace/warehouse/audit.jsonl")
+AUDIT_LOG_PATH = os.environ.get("AUDIT_LOG_PATH", "/workspace/audit/audit.jsonl")
 
 # 監査に載せる自由文の上限（文字数）。超えた分は切り詰めて末尾に印を付ける。
 MAX_FREE_TEXT_CHARS = 500

@@ -1,17 +1,26 @@
 ai_ready_lakehouse:
   target: dev
   outputs:
+    # lake.duckdb   bronze / silver / gold（全列）。dbt だけが読み書きする。エージェントには渡さない
+    # agent.duckdb  agent_gold（sensitivity=public の列だけの射影）。エージェントが読むのはこれだけ
+    #               （v2 設計 §4.2。docker-compose.yml の mcp はこのディレクトリだけをマウントする）
     dev:
       type: duckdb
-      path: /workspace/warehouse/dev.duckdb
+      path: /workspace/warehouse/lake.duckdb
       threads: 4
       extensions:
         - httpfs
         - parquet
+      attach:
+        - path: /workspace/warehouse/agent/agent.duckdb
+          alias: agent
     prod:
       type: duckdb
-      path: /workspace/warehouse/prod.duckdb
+      path: /workspace/warehouse/prod/lake.duckdb
       threads: 4
       extensions:
         - httpfs
         - parquet
+      attach:
+        - path: /workspace/warehouse/prod/agent/agent.duckdb
+          alias: agent
