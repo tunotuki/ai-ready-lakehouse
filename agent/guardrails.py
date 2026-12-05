@@ -11,8 +11,11 @@ postgres-mcp が pglast を使うのと同じ発想で、ここでは sqlglot �
 """
 from __future__ import annotations
 
+import re
+
 import sqlglot
 from sqlglot import exp
+from sqlglot.optimizer.scope import traverse_scope
 
 DIALECT = "duckdb"
 
@@ -40,12 +43,58 @@ def _schema_leaf(name: str) -> str:
     """'main_bronze' -> 'bronze' / 'bronze' -> 'bronze'"""
     return name.split("_")[-1] if name else ""
 
-# 危険な関数（ファイル/ネットワークアクセス）
+# 参照を許可するスキーマ（許可リスト）。ここに無いスキーマは、名前を列挙せずとも拒否される。
+_ALLOWED_SCHEMA_LEAVES = {"gold"}
+
+# テーブル／スキーマ識別子として許す形。'x.csv' や '/etc/passwd' のような
+# ファイルパス風の名前（DuckDB はテーブルが無いとファイルとして読もうとする）をここで落とす。
+_PLAIN_IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+# 危険な関数（ファイル/ネットワークアクセス）。
+# 多層防御の補助。テーブル位置の関数は下の許可リストが全拒否するので、
+# こちらは SELECT 句や WHERE 句などスカラー位置に置かれた呼び出しを拾う。
 _BLOCKED_FUNCTIONS = {
     "read_csv", "read_csv_auto", "read_parquet", "read_json", "read_json_auto",
     "read_text", "read_blob", "glob", "copy", "install", "load",
     "httpfs", "shell", "system",
+    "read_ndjson", "read_ndjson_auto", "parquet_scan", "parquet_metadata",
 }
+# 名前の前方一致で拒否する関数（read_* / duckdb_* / pragma_* / *_scan）
+_BLOCKED_FUNCTION_PREFIXES = ("read_", "duckdb_", "pragma_")
+_BLOCKED_FUNCTION_SUFFIXES = ("_scan",)
+
+# sqlglot が専用ノードにパースするファイル読み取り（Anonymous ではないので名前リストに掛からない）
+_FILE_READ_NODES = tuple(
+    getattr(exp, n) for n in ("ReadCSV", "ReadParquet") if hasattr(exp, n)
+)
+
+
+def _is_blocked_function(name: str) -> bool:
+    n = name.lower()
+    return (
+        n in _BLOCKED_FUNCTIONS
+        or n.startswith(_BLOCKED_FUNCTION_PREFIXES)
+        or n.endswith(_BLOCKED_FUNCTION_SUFFIXES)
+    )
+
+
+def _cte_reference_ids(tree: exp.Expression) -> set[int]:
+    """CTE を指している Table ノードの id を返す（スコープ解決つき）。
+
+    スキーマ無しのテーブル名が許されるのは、同じクエリ内で定義された CTE を
+    指しているときだけ。名前の一致だけで判定すると別スコープの CTE 名で
+    実テーブルを指せてしまうので、sqlglot のスコープ解析を使う。
+    """
+    try:
+        scopes = traverse_scope(tree)
+    except Exception as e:  # 解析できないものは通さない（fail closed）
+        raise GuardrailViolation(f"SQL の構造を解析できませんでした: {e}")
+    ids: set[int] = set()
+    for scope in scopes:
+        for table in scope.tables:
+            if not table.db and not table.catalog and table.name in scope.cte_sources:
+                ids.add(id(table))
+    return ids
 
 
 class GuardrailViolation(Exception):
@@ -97,31 +146,57 @@ def validate_sql(sql: str) -> dict:
                 f" 読み取り専用のため、データ変更・トランザクション制御・設定変更はできません。"
             )
 
-    # --- 参照テーブルの検査 ---
+    # --- 参照テーブルの検査（許可リスト方式） ---
+    # 参照してよいのは「gold スキーマの plain な識別子テーブル」と「同一クエリ内の CTE」だけ。
+    # テーブル関数・文字列リテラル・ファイルパス風の名前・catalog 修飾はすべて拒否する。
+    cte_refs = _cte_reference_ids(tree)
     referenced: list[str] = []
     for table in tree.find_all(exp.Table):
-        db = (table.db or "").lower()
-        name = (table.name or "").lower()
-        full = f"{db}.{name}" if db else name
-        referenced.append(full)
+        if id(table) in cte_refs:
+            continue
 
-        if _schema_leaf(db) in _BLOCKED_SCHEMA_LEAVES:
+        if not isinstance(table.this, exp.Identifier):
+            raise GuardrailViolation(
+                "テーブル関数やテーブル以外の式は FROM に置けません。"
+                " 参照できるのは gold スキーマのテーブル（schema.table）だけです。"
+            )
+
+        db = table.db or ""
+        name = table.name or ""
+        referenced.append(f"{db}.{name}".lower() if db else name.lower())
+
+        if _schema_leaf(db.lower()) in _BLOCKED_SCHEMA_LEAVES:
             raise GuardrailViolation(
                 f"スキーマ '{db}' へのアクセスは許可されていません。"
                 f" エージェントは gold スキーマのテーブルのみ参照できます。"
             )
-        if _schema_leaf(name) in _BLOCKED_SCHEMA_LEAVES or name in _BLOCKED_SCHEMA_LEAVES:
+        if name.lower() in _BLOCKED_SCHEMA_LEAVES or _schema_leaf(name.lower()) in _BLOCKED_SCHEMA_LEAVES:
+            raise GuardrailViolation(f"'{name}' へのアクセスは許可されていません。")
+
+        if (
+            table.catalog
+            or not db
+            or not _PLAIN_IDENTIFIER.match(db)
+            or not _PLAIN_IDENTIFIER.match(name)
+            or _schema_leaf(db.lower()) not in _ALLOWED_SCHEMA_LEAVES
+        ):
             raise GuardrailViolation(
-                f"'{name}' へのアクセスは許可されていません。"
+                "このテーブル参照は許可されていません。"
+                " 参照できるのは gold スキーマのテーブル（例: main_gold.fct_orders）だけです。"
             )
 
-    # --- 危険関数の検査 ---
-    for fn in tree.find_all(exp.Anonymous):
-        fname = (fn.this or "").lower() if isinstance(fn.this, str) else ""
-        if fname in _BLOCKED_FUNCTIONS:
+    # --- 危険関数の検査（スカラー位置も含む補助的な層） ---
+    for node in tree.walk():
+        if isinstance(node, _FILE_READ_NODES):
             raise GuardrailViolation(
-                f"関数 '{fname}' は使用できません（ファイル/ネットワークアクセスのため）。"
+                "ファイル読み取り関数は使用できません（ファイル/ネットワークアクセスのため）。"
             )
+        if isinstance(node, exp.Anonymous):
+            fname = node.this if isinstance(node.this, str) else ""
+            if _is_blocked_function(fname):
+                raise GuardrailViolation(
+                    f"関数 '{fname.lower()}' は使用できません（ファイル/ネットワークアクセスのため）。"
+                )
 
     return {
         "ok": True,

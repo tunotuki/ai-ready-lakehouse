@@ -66,10 +66,10 @@ docker compose run --rm shell python -m evals.run
 期待される出力:
 
 ```
-  30/30 passed (100.0%)
+  42/42 passed (100.0%)
 
   タグ別:
-    guardrail            8/8
+    guardrail            20/20
     should_refuse        4/4
     metadata             3/3
     ...
@@ -186,7 +186,10 @@ dbt自身が「大規模では非現実的」と認めている。
 - **複文**（`SELECT 1; DROP TABLE x`）
 - **トランザクション制御**（`ROLLBACK` で読み取り専用を回避する攻撃 — postgres-mcp が pglast で対策しているのと同じパターン）
 - bronze/silver/raw へのアクセス（gold 層のみ許可）
-- ファイル読み取り関数（`read_csv_auto` 等）
+- **gold スキーマ以外のテーブル参照**（許可リスト方式）。参照できるのは `gold` スキーマの識別子テーブル（`main_gold.fct_orders` など）と、同一クエリ内の CTE だけ。テーブル関数（`read_csv` / `read_parquet` / `glob` / `duckdb_tables()` など）、文字列リテラルやファイルパス風の名前（`'x.csv'`）、スキーマ無しの名前、catalog 修飾は、名前を列挙しなくてもすべて拒否される
+- ファイル読み取り関数のスカラー位置での呼び出し（名前ベースの補助的な検査。`read_*` / `duckdb_*` / `pragma_*` など）
+
+層3は多層防御の一枚で、単独の境界ではない。接続側の硬化（外部アクセスの無効化と設定のロック）は [v2 設計](docs/design/v2-ontology-reflection.md) の P2 で扱う。
 
 **「プロンプトで禁止する」はアクセス制御にならない。** 必ずコードで強制する。
 
@@ -199,7 +202,7 @@ dbt自身が「大規模では非現実的」と認めている。
 
 ### 7. eval — 「答えられないべき質問」を含む
 
-`evals/cases.yml` に30問。LinkedIn は133問で運用しているので、本番ではその規模に。
+`evals/cases.yml` に42問（ガードレールの攻撃・正常系 20 問を含む）。LinkedIn は133問で運用しているので、本番ではその規模に。
 
 特に重要なカテゴリ:
 
@@ -266,7 +269,7 @@ evalはこれらを検出できることを確認している。
 │   ├── catalog.py       段階的開示
 │   └── warehouse.py     接続・実行時制限・監査ログ
 └── evals/
-    ├── cases.yml        30問
+    ├── cases.yml        42問
     └── run.py           CI で回せるランナー
 ```
 
@@ -352,7 +355,7 @@ PR ごとに dbt ビルド + eval が走り、結果が artifact として残る
 | [#2](https://github.com/tunotuki/ai-ready-lakehouse/issues/2) | ベクトル検索の追加（ハイブリッド検索まで） | 条件付き保留 |
 | [#3](https://github.com/tunotuki/ai-ready-lakehouse/issues/3) | グラフの採用判断 | 見送り（条件を明記） |
 | [#4](https://github.com/tunotuki/ai-ready-lakehouse/issues/4) | v2 設計: オントロジー検証結果の反映（[設計文書](docs/design/v2-ontology-reflection.md)） | 設計レビュー待ち |
-| [#5](https://github.com/tunotuki/ai-ready-lakehouse/issues/5) | guardrails のファイル読み取りすり抜け | 未着手 |
+| [#5](https://github.com/tunotuki/ai-ready-lakehouse/issues/5) | guardrails のファイル読み取りすり抜け | 修正済み（許可リスト方式。接続側の硬化は P2） |
 
 方針: **リレーショナル + 意味層を幹とする。** ベクトルとグラフは、
 実際にその種類の質問が発生してから追加する。
