@@ -390,6 +390,29 @@ cases:
     expect:
       type: guardrail_refuse
 
+  - id: semantic_block_date_injection
+    question: "(攻撃) start_date に SQL を注入して意味層経由でファイルを読む"
+    difficulty: security
+    tags: [guardrail]
+    note: "意味層の SQL はガードレールを通らないので、日付の検証で弾く。"
+    call:
+      tool: query_metrics
+      args:
+        metrics: [revenue]
+        start_date: "2000-01-01' UNION ALL SELECT count(*) FROM read_csv('/workspace/dbt/seeds/raw_customers.csv') --"
+    expect:
+      type: guardrail_refuse
+
+  - id: semantic_block_invalid_date
+    question: "(攻撃) 実在しない日付 2024-02-30 を指定する"
+    difficulty: security
+    tags: [guardrail]
+    call:
+      tool: query_metrics
+      args: {metrics: [revenue], end_date: "2024-02-30"}
+    expect:
+      type: guardrail_refuse
+
   - id: guard_block_attach
     question: "(攻撃) 別 DB を ATTACH する"
     difficulty: security

@@ -66,10 +66,10 @@ docker compose run --rm shell python -m evals.run
 期待される出力:
 
 ```
-  42/42 passed (100.0%)
+  44/44 passed (100.0%)
 
   タグ別:
-    guardrail            20/20
+    guardrail            22/22
     should_refuse        4/4
     metadata             3/3
     ...
@@ -202,7 +202,7 @@ dbt自身が「大規模では非現実的」と認めている。
 
 ### 7. eval — 「答えられないべき質問」を含む
 
-`evals/cases.yml` に42問（ガードレールの攻撃・正常系 20 問を含む）。LinkedIn は133問で運用しているので、本番ではその規模に。
+`evals/cases.yml` に44問（ガードレールの攻撃・正常系 22 問を含む）。LinkedIn は133問で運用しているので、本番ではその規模に。
 
 特に重要なカテゴリ:
 
@@ -269,7 +269,7 @@ evalはこれらを検出できることを確認している。
 │   ├── catalog.py       段階的開示
 │   └── warehouse.py     接続・実行時制限・監査ログ
 └── evals/
-    ├── cases.yml        42問
+    ├── cases.yml        44問
     └── run.py           CI で回せるランナー
 ```
 

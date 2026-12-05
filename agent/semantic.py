@@ -10,7 +10,9 @@ SQL の組み立てはこのコードが決定論的に行うので、JOIN ミ�
 """
 from __future__ import annotations
 
+import datetime
 import os
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -23,6 +25,25 @@ SEMANTIC_MODEL_PATH = os.environ.get(
 
 class SemanticError(Exception):
     """意味層で解決できない要求。LLM にそのまま返して軌道修正させる。"""
+
+
+_ISO_DATE_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+
+
+def _parse_date(name: str, value: Any) -> str:
+    """YYYY-MM-DD の実在する日付だけを通し、正規化した文字列を返す。
+
+    意味層が組んだ SQL はガードレールを通らないので、SQL に埋め込む値はここで検査する。
+    fromisoformat は Python 3.11+ で `20240101` 等も受けるため、形式は正規表現でも縛る。
+    """
+    if not isinstance(value, str) or not _ISO_DATE_RE.fullmatch(value):
+        raise SemanticError(
+            f"{name} は YYYY-MM-DD 形式の日付で指定してください（受け取った値: {str(value)[:40]!r}）。"
+        )
+    try:
+        return datetime.date.fromisoformat(value).isoformat()
+    except ValueError:
+        raise SemanticError(f"{name} '{value}' は実在しない日付です。") from None
 
 
 @dataclass
@@ -124,6 +145,10 @@ class SemanticLayer:
         """
         if not metrics:
             raise SemanticError("metrics は1つ以上指定してください。")
+
+        # 期間は SQL に埋め込むので、最初に検査する（空文字・None は「指定なし」）
+        start_date = _parse_date("start_date", start_date) if start_date else None
+        end_date = _parse_date("end_date", end_date) if end_date else None
 
         dimensions = dimensions or []
         metric_objs = [self._get_metric(n) for n in metrics]
