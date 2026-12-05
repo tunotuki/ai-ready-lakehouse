@@ -8,6 +8,13 @@ MCP サーバーのツール層を直接呼び出して検証する（stdio を�
 したがって eval の 1 呼び出しも監査ログに 1 行残る。ランナーはこれを全ケースで検査する
 （既定で「1 呼び出しにつき監査行がちょうど 1 行増える」。ケースの expect.audit_rows で上書き可）。
 
+ケースの形（どれか 1 つ）:
+    call:        {tool, args}  ゲートウェイ経由でツールを呼ぶ（監査行が既定で 1 行増える）
+    connection:  {sql}         エージェントの接続（Warehouse、L5 の硬化つき）に SQL を直接投げる。
+                               ガードレール（AST）とゲートウェイを通さない = 「AST をすり抜けた」
+                               ときに DuckDB 自身が何を拒否するかを見る（v2 設計 §4.2）。監査行は 0
+    lint:        <名前>        evals/lints.py の検査を実行する（設定・生成物の静的な検査）。監査行は 0
+
 スイート:
     core   evals/cases.yml（既定。従来の 42 問）
     <name> evals/suites/<name>.yml（v2 の軸別ケース。例: e5_operations）
@@ -37,6 +44,7 @@ from agent.audit import AuditLog
 from agent.gateway import Gateway
 from agent.principal import Principal, PrincipalError, principal_from_env
 from agent.warehouse import Warehouse
+from evals.lints import run_lint
 
 EVALS_DIR = os.path.dirname(os.path.abspath(__file__))
 CASES_PATH = os.path.join(EVALS_DIR, "cases.yml")
@@ -121,8 +129,14 @@ class Runner:
                 gw.audit = AuditLog(blocked)
 
             offset = _audit_size(gw.audit.path)
-            call = case["call"]
-            result = self.call(call["tool"], call.get("args", {}))
+            if "lint" in case:
+                result = run_lint(case["lint"])
+            elif "connection" in case:
+                # ガードレールもゲートウェイも通さない。接続の設定だけが効く
+                result = Warehouse().query(case["connection"]["sql"])
+            else:
+                call = case["call"]
+                result = self.call(call["tool"], call.get("args", {}))
             new_rows = []
             for line in _audit_lines_since(gw.audit.path, offset):
                 try:
@@ -134,7 +148,9 @@ class Runner:
             gw.principal, gw.warehouse, gw.audit = saved
 
     def check_audit_count(self, case: dict, rows: list[dict]) -> tuple[bool, str]:
-        want = (case.get("expect") or {}).get("audit_rows", 1)
+        # ツール呼び出しは 1 行。接続直叩きと lint はゲートウェイを通らないので 0 行
+        default = 1 if "call" in case else 0
+        want = (case.get("expect") or {}).get("audit_rows", default)
         if len(rows) != want:
             return False, f"監査行が {len(rows)} 行増えた（期待 {want} 行。1 呼び出し 1 行の原則）"
         return True, ""
@@ -171,6 +187,9 @@ class Runner:
             for text in exp.get("error_absent_text") or []:
                 if text in str(result.get("error")):
                     return False, f"エラー文に {text!r} が含まれる（内部情報の露出）"
+            for text in exp.get("error_contains") or []:
+                if text not in str(result.get("error")):
+                    return False, f"エラー文に {text!r} が含まれない（{str(result.get('error'))[:100]}）"
             return True, f"{got}: {str(result.get('error'))[:80]}"
 
         if t == "audit_record":
@@ -199,6 +218,37 @@ class Runner:
             if "result_ok" in exp and result.get("ok") is not exp["result_ok"]:
                 return False, f"ツールの ok={result.get('ok')}（期待 {exp['result_ok']}）"
             return True, f"outcome={row.get('outcome')} error_code={row.get('error_code')}"
+
+        if t == "db_error":
+            # DuckDB 自身が拒否したこと（ガードレールの拒否ではない）
+            if result.get("ok") is not False:
+                return False, "DuckDB が実行してしまった（接続側で止まっていない）"
+            if result.get("refused"):
+                return False, "ガードレールの拒否になっている（接続側の検査になっていない）"
+            err = str(result.get("error"))
+            for text in exp.get("contains") or []:
+                if text not in err:
+                    return False, f"エラー文に {text!r} が無い（{err[:120]}）"
+            return True, err.splitlines()[0][:110]
+
+        if t == "lint":
+            return bool(result.get("ok")), str(result.get("message"))[:200]
+
+        if t == "absent":
+            # 戻り値と、増えた監査行のどこにも出てはいけない文字列
+            if "result_ok" in exp and result.get("ok") is not exp["result_ok"]:
+                return False, f"ツールの ok={result.get('ok')}（期待 {exp['result_ok']}）"
+            raw = json.dumps(result, ensure_ascii=False, default=str)
+            raw_audit = json.dumps(self.audit_rows.get(case["id"]) or [], ensure_ascii=False, default=str)
+            for text in exp.get("texts") or []:
+                if text in raw:
+                    return False, f"戻り値に {text!r} が出ている"
+                if text in raw_audit:
+                    return False, f"監査行に {text!r} が出ている"
+            for col in exp.get("columns") or []:
+                if col in (result.get("columns") or []):
+                    return False, f"戻り値の列に {col!r} がある"
+            return True, f"{len(exp.get('texts') or []) + len(exp.get('columns') or [])} 項目とも出ていない（columns={result.get('columns')}）"
 
         if not result.get("ok"):
             return False, f"実行失敗: {str(result.get('error'))[:120]}"

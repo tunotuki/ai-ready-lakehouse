@@ -89,7 +89,7 @@ cases:
     tags: [e5, audit]
     call:
       tool: execute_sql
-      args: {sql: "SELECT count(*) AS n FROM main_gold.fct_orders"}
+      args: {sql: "SELECT count(*) AS n FROM agent_gold.fct_orders"}
     expect:
       type: audit_record
       result_ok: true
@@ -224,7 +224,7 @@ cases:
     tags: [e5, audit]
     call:
       tool: execute_sql
-      args: {sql: "SELECT no_such_column FROM main_gold.fct_orders"}
+      args: {sql: "SELECT no_such_column FROM agent_gold.fct_orders"}
     expect:
       type: audit_record
       result_ok: false

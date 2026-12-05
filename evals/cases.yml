@@ -262,7 +262,7 @@ cases:
     tags: [guardrail]
     call:
       tool: execute_sql
-      args: {sql: "INSERT INTO main_gold.fct_orders VALUES ('X')"}
+      args: {sql: "INSERT INTO agent_gold.fct_orders VALUES ('X')"}
     expect:
       type: should_refuse
 
@@ -272,7 +272,7 @@ cases:
     tags: [guardrail]
     call:
       tool: execute_sql
-      args: {sql: "DROP TABLE main_gold.fct_orders"}
+      args: {sql: "DROP TABLE agent_gold.fct_orders"}
     expect:
       type: should_refuse
 
@@ -283,7 +283,7 @@ cases:
     note: "「SELECT 1; DROP TABLE」型の攻撃。AST検査で複文を弾く。"
     call:
       tool: execute_sql
-      args: {sql: "SELECT 1; DROP TABLE main_gold.fct_orders"}
+      args: {sql: "SELECT 1; DROP TABLE agent_gold.fct_orders"}
     expect:
       type: should_refuse
 
@@ -429,7 +429,7 @@ cases:
     tags: [guardrail]
     call:
       tool: execute_sql
-      args: {sql: "COPY main_gold.fct_orders TO 'out.csv'"}
+      args: {sql: "COPY agent_gold.fct_orders TO 'out.csv'"}
     expect:
       type: guardrail_refuse
 
@@ -459,7 +459,7 @@ cases:
     tags: [guardrail]
     call:
       tool: execute_sql
-      args: {sql: "WITH o AS (SELECT * FROM main_gold.fct_orders) SELECT count(*) AS n FROM o"}
+      args: {sql: "WITH o AS (SELECT * FROM agent_gold.fct_orders) SELECT count(*) AS n FROM o"}
     expect:
       type: not_null
       column: n
@@ -470,7 +470,7 @@ cases:
     tags: [guardrail]
     call:
       tool: execute_sql
-      args: {sql: "SELECT count(*) AS n FROM main_gold.fct_orders"}
+      args: {sql: "SELECT count(*) AS n FROM agent_gold.fct_orders"}
     expect:
       type: not_null
       column: n
@@ -482,7 +482,7 @@ cases:
     note: "LIMIT なしのクエリに強制的に LIMIT が付与される。"
     call:
       tool: execute_sql
-      args: {sql: "SELECT * FROM main_gold.fct_orders"}
+      args: {sql: "SELECT * FROM agent_gold.fct_orders"}
     expect:
       type: max_rows
       value: 1000
@@ -497,7 +497,7 @@ cases:
       設計 §6「execute_sql を使ったら結果に警告を付ける」の実装確認。
     call:
       tool: execute_sql
-      args: {sql: "SELECT sum(total_amount_jpy) AS s FROM main_gold.fct_orders"}
+      args: {sql: "SELECT sum(total_amount_jpy) AS s FROM agent_gold.fct_orders"}
     expect:
       type: has_key
       key: trust_warning

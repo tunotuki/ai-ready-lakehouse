@@ -1,0 +1,14 @@
+# E1 技術メタデータ（v2 設計 §8 E1）
+#
+# 実行: docker compose run --rm shell python -m evals.run --suite e1_metadata
+#
+# P2（Issue #13）: gold の全表・全列に description と sensitivity がある。
+# 同じ検査は dbt test（dbt/tests/assert_gold_columns_documented.sql）にもある。
+# こちらは manifest.json を読む側（エージェントのカタログが受け取る内容）で確かめる。
+
+cases:
+  - id: lint_gold_columns_documented
+    question: "(E1) gold の全表・全列に description と sensitivity がある"
+    tags: [e1, metadata, lint]
+    lint: gold_columns_documented
+    expect: {type: lint}
