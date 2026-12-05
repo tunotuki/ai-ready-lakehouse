@@ -16,6 +16,20 @@ outcome の分類:
           クォータ超過、引数の欠落・型違い、存在しないテーブル、不明なツール
   error   システム側の失敗。SQL 実行エラー、カタログ未生成、想定外の例外
 
+ツール面（agent/tools.py）:
+  default  既定。生 SQL（execute_sql）が無い。MCP サーバー `agent.server` が使う
+  analyst  default + execute_sql。別エントリ `agent.server_analyst`（ENABLE_RAW_SQL=1）だけが使う
+  ツール面に無いツールは unknown_tool で拒否する。execute_sql は既知の名前なので監査の
+  tool_used にそのまま残る（既定のツール面での生 SQL の需要 = 意味層のカバレッジ不足の KPI）。
+
+1 呼び出しの流れ:
+  1. ツール面にあるか（無ければ denied / unknown_tool）
+  2. 引数を JSON Schema で検証（agent/tools.py。違反は denied / invalid_argument か missing_argument）
+  3. ツール本体
+  4. 戻り値のスクリーニング（agent/screening.py。メール・電話のマスク、セル長・行数の上限）。
+     書き換えた数を監査の screened に残す。多層防御であって強制ではない（強制は L5）
+  5. 監査に 1 行
+
 監査の error 欄:
   denied  error_code ごとの定型文だけ（ガードレール違反は種別つき）。エージェントへ返す
           エラー文はクライアントの入力（SQL の断片、未定義の指標名など）を含みうるので
@@ -36,18 +50,18 @@ from agent.audit import AuditLog, AuditWriteError, args_hash, audit_names, mask_
 from agent.catalog import Catalog
 from agent.guardrails import GuardrailViolation, enforce_limit, validate_sql
 from agent.principal import Principal
+from agent.screening import mask_patterns, screen_result
 from agent.semantic import SemanticError, SemanticLayer
-from agent.warehouse import MAX_ROWS, QuotaExceeded, Warehouse
-
-# v2 P1 時点のツール面。execute_sql を既定から外すのは P3。
-TOOL_NAMES = (
-    "list_metrics",
-    "get_metric_detail",
-    "query_metrics",
-    "search_tables",
-    "get_table_schema",
-    "execute_sql",
+from agent.tools import (
+    ALL_TOOL_NAMES,
+    SURFACE_DEFAULT,
+    ArgumentError,
+    ToolSpec,
+    tool_names as surface_tool_names,
+    tool_specs,
+    validate_args,
 )
+from agent.warehouse import MAX_ROWS, QuotaExceeded, Warehouse
 
 HINTS = {
     "semantic_error": "list_metrics で利用可能な指標を確認してください。",
@@ -55,6 +69,12 @@ HINTS = {
     "quota_exceeded": "クエリ数の上限に達しました。",
     "catalog_unavailable": "先に `docker compose run --rm dbt` を実行してください。",
 }
+
+# 既定のツール面で execute_sql を呼ばれたときのヒント
+RAW_SQL_HINT = (
+    "このツール面に生 SQL はありません。list_metrics の指標で答えられない質問には"
+    "「その指標は定義されていません」と回答してください。"
+)
 
 
 # 監査の error 欄に書く定型文（denied のとき）。クライアント由来の文字列を含めない。
@@ -91,45 +111,6 @@ class _Trace:
         self.table_snapshot_time: str | None = None
 
 
-def _require(args: dict, key: str) -> Any:
-    if key not in args or args[key] is None:
-        raise ToolDenied("missing_argument", f"引数 '{key}' は必須です。")
-    return args[key]
-
-
-def _int_arg(args: dict, key: str, default: int) -> int:
-    value = args.get(key, default)
-    if isinstance(value, bool):
-        raise ToolDenied("invalid_argument", f"引数 '{key}' は整数で指定してください。")
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        raise ToolDenied("invalid_argument", f"引数 '{key}' は整数で指定してください。") from None
-
-
-def _str_arg(args: dict, key: str) -> str:
-    value = _require(args, key)
-    if not isinstance(value, str):
-        raise ToolDenied("invalid_argument", f"引数 '{key}' は文字列で指定してください。")
-    return value
-
-
-def _opt_str_arg(args: dict, key: str) -> str | None:
-    value = args.get(key)
-    if value is not None and not isinstance(value, str):
-        raise ToolDenied("invalid_argument", f"引数 '{key}' は文字列で指定してください。")
-    return value
-
-
-def _str_list_arg(args: dict, key: str, *, required: bool) -> list[str] | None:
-    value = _require(args, key) if required else args.get(key)
-    if value is None:
-        return None
-    if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
-        raise ToolDenied("invalid_argument", f"引数 '{key}' は文字列の配列で指定してください。")
-    return value
-
-
 class Gateway:
     def __init__(
         self,
@@ -139,12 +120,29 @@ class Gateway:
         catalog: Catalog | None = None,
         warehouse: Warehouse | None = None,
         audit: AuditLog | None = None,
+        surface: str = SURFACE_DEFAULT,
     ):
+        surface_tool_names(surface)  # 不明なツール面ならここで ValueError
+        self.surface = surface
         self.principal = principal
         self.semantic = semantic or SemanticLayer()
         self.catalog = catalog or Catalog()
         self.warehouse = warehouse or Warehouse()
         self.audit = audit or AuditLog()
+
+    # -- ツール面 -------------------------------------------------------------
+
+    @property
+    def tool_names(self) -> tuple[str, ...]:
+        return surface_tool_names(self.surface)
+
+    def list_tools(self) -> list[ToolSpec]:
+        """このゲートウェイのツール面（MCP の list_tools はこれをそのまま返す）。"""
+        return tool_specs(
+            self.surface,
+            metric_names=sorted(self.semantic.metrics),
+            table_names=self.catalog.table_names if self.catalog.is_loaded else [],
+        )
 
     # -- 入口 ---------------------------------------------------------------
 
@@ -162,6 +160,10 @@ class Gateway:
             if not isinstance(raw_args, dict):
                 raise ToolDenied("invalid_argument", "引数はオブジェクトで指定してください。")
             result = self._dispatch(tool, raw_args, trace)
+            trace.screened = screen_result(result, max_rows=MAX_ROWS).screened
+            if "rows" in result:  # スクリーニングで行を落としたら、監査もそれに合わせる
+                trace.row_count = result["row_count"]
+                trace.truncated = bool(result.get("truncated"))
             if result.get("ok"):
                 outcome = "ok"
             else:
@@ -170,6 +172,8 @@ class Gateway:
                 error = str(result.get("error"))
                 result["error_code"] = error_code
         except ToolDenied as e:
+            outcome, error_code, error = "denied", e.code, str(e)
+        except ArgumentError as e:
             outcome, error_code, error = "denied", e.code, str(e)
         except SemanticError as e:
             outcome, error_code, error = "denied", "semantic_error", str(e)
@@ -187,8 +191,13 @@ class Gateway:
             result = {"ok": False, "error": error, "error_code": error_code, "refused": True}
             if error_code in HINTS:
                 result["hint"] = HINTS[error_code]
+            if error_code == "unknown_tool" and tool in ALL_TOOL_NAMES:
+                result["hint"] = RAW_SQL_HINT
         elif outcome == "error" and error_code == "internal_error":
             result = {"ok": False, "error": error, "error_code": error_code}
+        if outcome == "denied" or error_code == "internal_error":
+            # 理由文にはクライアントの入力（SQL の断片など）や例外の文面が入りうる。返す前にマスクする
+            screen_result(result, max_rows=MAX_ROWS)
 
         # 監査の error 欄（モジュール docstring「監査の error 欄」）
         if outcome == "denied":
@@ -204,7 +213,7 @@ class Gateway:
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "principal": self.principal.to_dict(),
             # ツール名はクライアントが任意に送れるので、ツール面に無い名前はマスク + 上限をかける
-            "tool_used": tool if tool in TOOL_NAMES else mask_text(str(tool)),
+            "tool_used": tool if tool in ALL_TOOL_NAMES else mask_text(str(tool)),
             "outcome": outcome,
             "error_code": error_code,
             "error": audit_error,
@@ -213,7 +222,8 @@ class Gateway:
             "args_hash": args_hash(raw_args),
             "metric_names": trace.metric_names,
             "dimensions": trace.dimensions,
-            "generated_sql": trace.generated_sql,
+            # 実行した SQL は全文を残す（長さ上限なし）が、リテラルに入ったメール・電話番号はマスクする
+            "generated_sql": mask_patterns(trace.generated_sql)[0] if trace.generated_sql else None,
             "semantic_explain": trace.semantic_explain,
             "row_count": trace.row_count,
             "truncated": trace.truncated,
@@ -238,41 +248,51 @@ class Gateway:
 
     # -- ツール本体 -----------------------------------------------------------
 
-    def _dispatch(self, tool: str, args: dict, trace: _Trace) -> dict[str, Any]:
+    def _dispatch(self, tool: str, raw_args: dict, trace: _Trace) -> dict[str, Any]:
+        if tool not in self.tool_names:
+            raise ToolDenied("unknown_tool", f"不明なツール: {tool}")
+
+        # 検証の前に、何を指定されたかを（マスク + 上限つきで）控えておく。
+        # 型違い・過長で拒否された呼び出しでも、監査で何が試されたかが分かるようにする
+        if tool == "get_metric_detail":
+            metric = raw_args.get("metric")
+            trace.lookup = metric if isinstance(metric, str) else None
+            if "metric" in raw_args:
+                trace.metric_names = audit_names([metric], self.semantic.metrics)
+        elif tool == "query_metrics":
+            trace.metric_names = audit_names(raw_args.get("metrics"), self.semantic.metrics)
+            trace.dimensions = audit_names(raw_args.get("dimensions"), self.semantic.dimensions)
+        elif tool in ("search_tables", "get_table_schema"):
+            value = raw_args.get("query" if tool == "search_tables" else "table")
+            trace.lookup = value if isinstance(value, str) else None
+
+        args = validate_args(tool, raw_args)
+
         if tool == "list_metrics":
             metrics = self.semantic.list_metrics()
             trace.row_count = len(metrics)
-            return {
-                "ok": True,
-                "metrics": metrics,
-                "note": (
-                    "ここに無い指標については、勝手に計算せず"
-                    "「その指標は定義されていません」と回答してください。"
+            note = (
+                "ここに無い指標については、勝手に計算せず"
+                "「その指標は定義されていません」と回答してください。"
+            )
+            if "execute_sql" in self.tool_names:
+                note += (
                     "どうしても必要なら search_tables から生SQLを検討しますが、"
                     "その場合は数値の信頼度が下がることを明示してください。"
-                ),
-            }
+                )
+            return {"ok": True, "metrics": metrics, "note": note}
 
         if tool == "get_metric_detail":
-            metric = _require(args, "metric")
-            trace.lookup = metric if isinstance(metric, str) else None
-            trace.metric_names = audit_names([metric], self.semantic.metrics)
-            metric = _str_arg(args, "metric")
-            return {"ok": True, **self.semantic.metric_detail(metric)}
+            return {"ok": True, **self.semantic.metric_detail(args["metric"])}
 
         if tool == "query_metrics":
-            # 型検査の前に、何を指定されたかを（マスク + 上限つきで）控えておく
-            trace.metric_names = audit_names(args.get("metrics"), self.semantic.metrics)
-            trace.dimensions = audit_names(args.get("dimensions"), self.semantic.dimensions)
-            metrics = _str_list_arg(args, "metrics", required=True)
-            dimensions = _str_list_arg(args, "dimensions", required=False)
-            limit = min(_int_arg(args, "limit", 100), MAX_ROWS)
+            limit = args.get("limit", 100)
             sql, explain = self.semantic.build_query(
-                metrics=metrics,
-                dimensions=dimensions,
-                start_date=_opt_str_arg(args, "start_date"),
-                end_date=_opt_str_arg(args, "end_date"),
-                order_by=_opt_str_arg(args, "order_by"),
+                metrics=args["metrics"],
+                dimensions=args.get("dimensions"),
+                start_date=args.get("start_date"),
+                end_date=args.get("end_date"),
+                order_by=args.get("order_by"),
                 limit=limit,
             )
             trace.generated_sql = sql
@@ -290,9 +310,7 @@ class Gateway:
                     "error_code": "catalog_unavailable",
                     "hint": HINTS["catalog_unavailable"],
                 }
-            query = _opt_str_arg(args, "query") or ""
-            trace.lookup = query
-            results = self.catalog.search_tables(query, limit=_int_arg(args, "limit", 5))
+            results = self.catalog.search_tables(args["query"], limit=args.get("limit", 5))
             trace.row_count = len(results)
             return {
                 "ok": True,
@@ -301,10 +319,8 @@ class Gateway:
             }
 
         if tool == "get_table_schema":
-            table = _str_arg(args, "table")
-            trace.lookup = table
             try:
-                schema = self.catalog.get_table_schema(table)
+                schema = self.catalog.get_table_schema(args["table"])
             except KeyError as e:
                 # Catalog は存在しないテーブルで KeyError を投げる。それ以外の KeyError は
                 # 内部エラーとして扱うため、ここだけで拒否に変換する。
@@ -312,7 +328,7 @@ class Gateway:
             return {"ok": True, **schema}
 
         if tool == "execute_sql":
-            sql = _str_arg(args, "sql")
+            sql = args["sql"]
             check = validate_sql(sql)              # 層3: AST 検査（多層防御）
             guarded = enforce_limit(sql, MAX_ROWS)  # 層2: 行数強制
             # 引数の全文は監査に載せない方針（§5.2）。ガードレールを通過して
@@ -324,6 +340,7 @@ class Gateway:
             result["generated_sql"] = guarded
             return result
 
+        # tool_names() と上の分岐がずれたときだけ来る
         raise ToolDenied("unknown_tool", f"不明なツール: {tool}")
 
     @staticmethod

@@ -6,6 +6,9 @@ duckdb==1.4.1
 # MCP サーバー
 mcp==1.19.0
 
+# ツール引数の JSON Schema 検証（agent/tools.py）。mcp の依存として入っていた版を明示的に固定
+jsonschema==4.26.0
+
 # SQL 構文解析（ガードレール層3）
 sqlglot==27.28.0
 

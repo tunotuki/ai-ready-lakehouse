@@ -153,6 +153,10 @@ class Warehouse:
                 # DuckDB はステートメント単位のタイムアウトを直接持たないため、
                 # 実行後に閾値超過を検出して警告する（本番では別プロセス+kill が必要）。
                 rel = con.sql(sql)
+                if rel is None:
+                    # 結果を返さない文（CREATE TEMP TABLE など）。DuckDB は実行したうえで None を返す。
+                    # read_only なので永続の変更はできず、接続はこの呼び出しで閉じる
+                    raise ValueError("結果を返さない文は実行できません（SELECT のみ）。")
                 columns = list(rel.columns)
                 fetched = rel.fetchmany(max_rows + 1)
                 if len(fetched) > max_rows:

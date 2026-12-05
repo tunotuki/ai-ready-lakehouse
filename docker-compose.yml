@@ -52,6 +52,35 @@ services:
     tty: true
     command: ["python", "-m", "agent.server"]
 
+  # 分析者向けの MCP サーバー（既定のツール面 + execute_sql、v2 設計 §5.1 / §9 判断 3）。
+  # マウントは mcp と同じ制限（lint_compose_mcp_mounts で両方を固定）。ENABLE_RAW_SQL=1 が無いと起動しない。
+  # 例: AGENT_PRINCIPAL=alice docker compose run --rm -T mcp-analyst
+  mcp-analyst:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    image: ai-ready-lakehouse:latest
+    working_dir: /workspace
+    volumes:
+      - ./agent:/workspace/agent:ro
+      - ./semantic:/workspace/semantic:ro
+      - ./dbt/target:/workspace/dbt/target:ro
+      - ./warehouse/agent:/workspace/warehouse/agent:ro
+      - ./audit:/workspace/audit
+    environment:
+      WAREHOUSE_PATH: /workspace/warehouse/agent/agent.duckdb
+      DBT_MANIFEST_PATH: /workspace/dbt/target/manifest.json
+      SEMANTIC_MODEL_PATH: /workspace/semantic/metrics.yml
+      MAX_ROWS: "1000"
+      QUERY_TIMEOUT_SECONDS: "30"
+      AUDIT_LOG_PATH: /workspace/audit/audit.jsonl
+      AGENT_PRINCIPAL: ${AGENT_PRINCIPAL:-local-user}
+      AGENT_ROLE: agent
+      ENABLE_RAW_SQL: "1"
+    stdin_open: true
+    tty: true
+    command: ["python", "-m", "agent.server_analyst"]
+
   # 開発・eval 用。lake.duckdb も見える（E4 の eval で「ファイルがあっても ATTACH できない」を
   # 確かめるため）。エージェントの接続（WAREHOUSE_PATH）は mcp と同じ agent.duckdb。
   shell:
