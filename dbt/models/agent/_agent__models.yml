@@ -1,0 +1,22 @@
+version: 2
+
+# ============================================================================
+# エージェント向け射影（L5、v2 設計 §4.2）
+#
+#   出力先: agent.duckdb の agent_gold スキーマ（dbt_project.yml で database / schema を指定）
+#   中身:   gold の各表から sensitivity=public の列だけを物理テーブルとして複製
+#
+# 説明文はここに書かない。エージェントが読む説明は gold 側（_gold__models.yml）が正本で、
+# agent/catalog.py が gold の説明を agent_gold の表名で返す。
+# 射影の検査は dbt/tests/ の singular test（assert_agent_projection_*）。
+# ============================================================================
+
+models:
+  - name: agent_fct_orders
+    description: "fct_orders の L5 射影（public 列のみ）。説明は fct_orders を参照。"
+  - name: agent_fct_order_items
+    description: "fct_order_items の L5 射影（public 列のみ）。説明は fct_order_items を参照。"
+  - name: agent_dim_customers
+    description: "dim_customers の L5 射影（public 列のみ。customer_name / email は含まない）。"
+  - name: agent_dim_products
+    description: "dim_products の L5 射影（public 列のみ）。説明は dim_products を参照。"

@@ -25,6 +25,13 @@ models:
     gold:
       +materialized: table
       +schema: gold
+    # L5 射影（v2 設計 §4.2）。agent.duckdb（profiles.yml の attach で alias: agent）の
+    # agent_gold スキーマに物理テーブルで出す。スキーマ名は macros/generate_schema_name.sql
+    # により接頭辞なしの agent_gold になる。
+    agent:
+      +materialized: table
+      +database: agent
+      +schema: agent_gold
 
 seeds:
   ai_ready_lakehouse:
