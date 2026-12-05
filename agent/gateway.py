@@ -15,6 +15,15 @@ outcome の分類:
   denied  呼び出し側の誤り・方針による拒否。ガードレール違反、SemanticError、
           クォータ超過、引数の欠落・型違い、存在しないテーブル、不明なツール
   error   システム側の失敗。SQL 実行エラー、カタログ未生成、想定外の例外
+
+監査の error 欄:
+  denied  error_code ごとの定型文だけ（ガードレール違反は種別つき）。エージェントへ返す
+          エラー文はクライアントの入力（SQL の断片、未定義の指標名など）を含みうるので
+          監査には書かない。何を指定したかは metric_names / dimensions / lookup に、
+          マスクと上限をかけて残る。
+  error   query_failed はマスク + 上限をかけた DB のエラー文（実行した SQL は
+          generated_sql に残っているので、それ以上の情報は増えない）。
+          internal_error は例外の型名だけ。詳細は stderr に出す。
 """
 from __future__ import annotations
 
@@ -23,7 +32,7 @@ import time
 from datetime import datetime, timezone
 from typing import Any
 
-from agent.audit import AuditLog, AuditWriteError, args_hash, mask_text
+from agent.audit import AuditLog, AuditWriteError, args_hash, audit_names, mask_text
 from agent.catalog import Catalog
 from agent.guardrails import GuardrailViolation, enforce_limit, validate_sql
 from agent.principal import Principal
@@ -45,6 +54,17 @@ HINTS = {
     "guardrail_violation": "読み取り専用の SELECT 文のみ実行できます。",
     "quota_exceeded": "クエリ数の上限に達しました。",
     "catalog_unavailable": "先に `docker compose run --rm dbt` を実行してください。",
+}
+
+
+# 監査の error 欄に書く定型文（denied のとき）。クライアント由来の文字列を含めない。
+AUDIT_DENIED_TEXT = {
+    "semantic_error": "意味層の定義外の指定（指標・軸・組み合わせ・order_by）",
+    "guardrail_violation": "ガードレール違反",  # 種別を後ろに付ける
+    "quota_exceeded": "クエリ数の上限超過",
+    "missing_argument": "必須引数の欠落",
+    "invalid_argument": "引数の型・値が不正",
+    "unknown_tool": "ツール面に無いツール名",
 }
 
 
@@ -87,11 +107,27 @@ def _int_arg(args: dict, key: str, default: int) -> int:
         raise ToolDenied("invalid_argument", f"引数 '{key}' は整数で指定してください。") from None
 
 
-def _str_list(value: Any) -> list[str] | None:
-    """監査用。文字列の配列だけを残す（それ以外は記録しない）。"""
-    if isinstance(value, list) and all(isinstance(v, str) for v in value):
-        return list(value)
-    return None
+def _str_arg(args: dict, key: str) -> str:
+    value = _require(args, key)
+    if not isinstance(value, str):
+        raise ToolDenied("invalid_argument", f"引数 '{key}' は文字列で指定してください。")
+    return value
+
+
+def _opt_str_arg(args: dict, key: str) -> str | None:
+    value = args.get(key)
+    if value is not None and not isinstance(value, str):
+        raise ToolDenied("invalid_argument", f"引数 '{key}' は文字列で指定してください。")
+    return value
+
+
+def _str_list_arg(args: dict, key: str, *, required: bool) -> list[str] | None:
+    value = _require(args, key) if required else args.get(key)
+    if value is None:
+        return None
+    if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+        raise ToolDenied("invalid_argument", f"引数 '{key}' は文字列の配列で指定してください。")
+    return value
 
 
 class Gateway:
@@ -120,6 +156,8 @@ class Gateway:
         result: dict[str, Any] = {}
         error_code: str | None = None
         error: str | None = None
+        guardrail_kind: str | None = None
+        internal_type: str | None = None
         try:
             if not isinstance(raw_args, dict):
                 raise ToolDenied("invalid_argument", "引数はオブジェクトで指定してください。")
@@ -137,10 +175,13 @@ class Gateway:
             outcome, error_code, error = "denied", "semantic_error", str(e)
         except GuardrailViolation as e:
             outcome, error_code, error = "denied", "guardrail_violation", f"ガードレール違反: {e}"
+            guardrail_kind = e.kind
         except QuotaExceeded as e:
             outcome, error_code, error = "denied", "quota_exceeded", str(e)
         except Exception as e:  # noqa: BLE001
             outcome, error_code, error = "error", "internal_error", f"{type(e).__name__}: {e}"
+            internal_type = type(e).__name__
+            print(f"[gateway] internal_error in {tool!r}: {error}", file=sys.stderr)
 
         if outcome == "denied":
             result = {"ok": False, "error": error, "error_code": error_code, "refused": True}
@@ -149,6 +190,16 @@ class Gateway:
         elif outcome == "error" and error_code == "internal_error":
             result = {"ok": False, "error": error, "error_code": error_code}
 
+        # 監査の error 欄（モジュール docstring「監査の error 欄」）
+        if outcome == "denied":
+            audit_error = AUDIT_DENIED_TEXT.get(error_code, "拒否")
+            if guardrail_kind:
+                audit_error += f": {guardrail_kind}"
+        elif error_code == "internal_error":
+            audit_error = internal_type
+        else:
+            audit_error = mask_text(error)
+
         record = {
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "principal": self.principal.to_dict(),
@@ -156,7 +207,7 @@ class Gateway:
             "tool_used": tool if tool in TOOL_NAMES else mask_text(str(tool)),
             "outcome": outcome,
             "error_code": error_code,
-            "error": mask_text(error),
+            "error": audit_error,
             "question": mask_text(raw_args.get("question")) if isinstance(raw_args, dict) else None,
             "lookup": mask_text(trace.lookup),
             "args_hash": args_hash(raw_args),
@@ -204,22 +255,24 @@ class Gateway:
 
         if tool == "get_metric_detail":
             metric = _require(args, "metric")
-            trace.lookup = str(metric)
-            if isinstance(metric, str):
-                trace.metric_names = [metric]
+            trace.lookup = metric if isinstance(metric, str) else None
+            trace.metric_names = audit_names([metric], self.semantic.metrics)
+            metric = _str_arg(args, "metric")
             return {"ok": True, **self.semantic.metric_detail(metric)}
 
         if tool == "query_metrics":
-            metrics = _require(args, "metrics")
-            trace.metric_names = _str_list(metrics)
-            trace.dimensions = _str_list(args.get("dimensions"))
+            # 型検査の前に、何を指定されたかを（マスク + 上限つきで）控えておく
+            trace.metric_names = audit_names(args.get("metrics"), self.semantic.metrics)
+            trace.dimensions = audit_names(args.get("dimensions"), self.semantic.dimensions)
+            metrics = _str_list_arg(args, "metrics", required=True)
+            dimensions = _str_list_arg(args, "dimensions", required=False)
             limit = min(_int_arg(args, "limit", 100), MAX_ROWS)
             sql, explain = self.semantic.build_query(
                 metrics=metrics,
-                dimensions=args.get("dimensions"),
-                start_date=args.get("start_date"),
-                end_date=args.get("end_date"),
-                order_by=args.get("order_by"),
+                dimensions=dimensions,
+                start_date=_opt_str_arg(args, "start_date"),
+                end_date=_opt_str_arg(args, "end_date"),
+                order_by=_opt_str_arg(args, "order_by"),
                 limit=limit,
             )
             trace.generated_sql = sql
@@ -237,9 +290,9 @@ class Gateway:
                     "error_code": "catalog_unavailable",
                     "hint": HINTS["catalog_unavailable"],
                 }
-            query = args.get("query", "")
-            trace.lookup = str(query)
-            results = self.catalog.search_tables(str(query), limit=_int_arg(args, "limit", 5))
+            query = _opt_str_arg(args, "query") or ""
+            trace.lookup = query
+            results = self.catalog.search_tables(query, limit=_int_arg(args, "limit", 5))
             trace.row_count = len(results)
             return {
                 "ok": True,
@@ -248,8 +301,8 @@ class Gateway:
             }
 
         if tool == "get_table_schema":
-            table = _require(args, "table")
-            trace.lookup = str(table)
+            table = _str_arg(args, "table")
+            trace.lookup = table
             try:
                 schema = self.catalog.get_table_schema(table)
             except KeyError as e:
@@ -259,9 +312,7 @@ class Gateway:
             return {"ok": True, **schema}
 
         if tool == "execute_sql":
-            sql = _require(args, "sql")
-            if not isinstance(sql, str):
-                raise ToolDenied("invalid_argument", "引数 'sql' は文字列で指定してください。")
+            sql = _str_arg(args, "sql")
             check = validate_sql(sql)              # 層3: AST 検査（多層防御）
             guarded = enforce_limit(sql, MAX_ROWS)  # 層2: 行数強制
             # 引数の全文は監査に載せない方針（§5.2）。ガードレールを通過して

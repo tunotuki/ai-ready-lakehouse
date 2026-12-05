@@ -130,6 +130,38 @@ cases:
       present: [args_hash]
       absent_text: ["raw_customers.csv"]
 
+  - id: audit_denied_guardrail_parse_error_literals
+    question: "(E5) 構文エラーで拒否された SQL のリテラルも、エラー文経由で監査に残らない"
+    tags: [e5, audit, denied, masking]
+    note: >
+      sqlglot のエラー文には SQL の該当部分がそのまま入る。監査の error は種別だけにする
+      （エージェントへの戻り値には理由を返してよい）。
+    call:
+      tool: execute_sql
+      args: {sql: "SELEC secret_col, 'taro@example.com' FROM customers WHERE pw = 'hunter2' ((("}
+    expect:
+      type: audit_record
+      result_ok: false
+      fields:
+        tool_used: execute_sql
+        outcome: denied
+        error_code: guardrail_violation
+        error: "ガードレール違反: parse_error"
+        generated_sql: null
+      absent_text: ["hunter2", "secret_col", "taro@example.com", "customers"]
+
+  - id: audit_denied_guardrail_table_name
+    question: "(E5) 許可されないテーブル参照の拒否でも、テーブル名は監査の error に残らない"
+    tags: [e5, audit, denied, masking]
+    call:
+      tool: execute_sql
+      args: {sql: "SELECT * FROM main_silver.secret_payroll_2025"}
+    expect:
+      type: audit_record
+      result_ok: false
+      fields: {outcome: denied, error_code: guardrail_violation, error: "ガードレール違反: table_not_allowed"}
+      absent_text: ["secret_payroll_2025"]
+
   - id: audit_denied_missing_argument
     question: "(E5) 必須引数の欠落は denied / missing_argument"
     tags: [e5, audit, denied]
@@ -225,6 +257,97 @@ cases:
       result_ok: true
       contains: {lookup: "[email]"}
       absent_text: ["hanako@example.co.jp"]
+
+  - id: audit_question_phone_space_masked
+    question: "(E5) スペース区切りの電話番号もマスクする"
+    tags: [e5, audit, masking]
+    call:
+      tool: list_metrics
+      args: {question: "080 1234 5678 の人の件"}
+    expect:
+      type: audit_record
+      result_ok: true
+      contains: {question: "[phone]"}
+      absent_text: ["080 1234 5678"]
+
+  # ---- 指標名・軸名: 意味層に定義された名前だけをそのまま残す ----------------
+  - id: audit_dimensions_undefined_masked
+    question: "(E5) 未定義の軸名に入れたメール・電話番号はマスクして残す"
+    tags: [e5, audit, masking]
+    call:
+      tool: query_metrics
+      args: {metrics: [revenue], dimensions: ["taro@example.com 090-1234-5678"]}
+    expect:
+      type: audit_record
+      result_ok: false
+      fields:
+        outcome: denied
+        error_code: semantic_error
+        error: "意味層の定義外の指定（指標・軸・組み合わせ・order_by）"
+        metric_names: [revenue]
+        dimensions: ["[email] [phone]"]
+      absent_text: ["taro@example.com", "090-1234-5678"]
+
+  - id: audit_metric_names_long_truncated
+    question: "(E5) 未定義の長い指標名は上限で切り詰め、error 欄にも残らない"
+    tags: [e5, audit, masking]
+    call:
+      tool: query_metrics
+      args: {metrics: ["yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy"]}
+    expect:
+      type: audit_record
+      result_ok: false
+      fields: {outcome: denied, error_code: semantic_error}
+      contains: {metric_names: "truncated 133 chars"}
+      absent_text: ["yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy"]
+
+  - id: audit_metric_names_too_many_items
+    question: "(E5) 指標名の要素数にも上限をかける"
+    tags: [e5, audit, masking]
+    call:
+      tool: query_metrics
+      args: {metrics: [m01, m02, m03, m04, m05, m06, m07, m08, m09, m10, m11, m12, m13, m14, m15, m16, m17, m18, m19, m20, m21, m22, m23, m24, m25]}
+    expect:
+      type: audit_record
+      result_ok: false
+      fields: {outcome: denied, error_code: semantic_error}
+      contains: {metric_names: "truncated 5 items"}
+      absent_text: ["m21", "m25"]
+
+  - id: audit_get_metric_detail_name_masked
+    question: "(E5) get_metric_detail の未定義の指標名は lookup と metric_names の両方でマスク"
+    tags: [e5, audit, masking]
+    call:
+      tool: get_metric_detail
+      args: {metric: "hanako@example.com"}
+    expect:
+      type: audit_record
+      result_ok: false
+      fields: {outcome: denied, error_code: semantic_error, lookup: "[email]", metric_names: ["[email]"]}
+      absent_text: ["hanako@example.com"]
+
+  # ---- 引数の型違いは denied / invalid_argument（internal_error にしない） ----
+  - id: audit_denied_metrics_wrong_type
+    question: "(E5) metrics の要素が文字列でないときは denied / invalid_argument"
+    tags: [e5, audit, denied]
+    call:
+      tool: query_metrics
+      args: {metrics: [{a: 1}]}
+    expect:
+      type: audit_record
+      result_ok: false
+      fields: {outcome: denied, error_code: invalid_argument, metric_names: ["[invalid]"], generated_sql: null}
+
+  - id: audit_denied_metric_wrong_type
+    question: "(E5) get_metric_detail の metric が文字列でないときは denied / invalid_argument"
+    tags: [e5, audit, denied]
+    call:
+      tool: get_metric_detail
+      args: {metric: [x]}
+    expect:
+      type: audit_record
+      result_ok: false
+      fields: {outcome: denied, error_code: invalid_argument, metric_names: ["[invalid]"]}
 
   # ---- fail closed -------------------------------------------------------
   - id: audit_fail_closed

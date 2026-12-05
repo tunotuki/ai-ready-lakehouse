@@ -33,7 +33,8 @@ services:
       MAX_ROWS: "1000"
       QUERY_TIMEOUT_SECONDS: "30"
       AUDIT_LOG_PATH: /workspace/warehouse/audit.jsonl
-      # 呼び出し主体（監査ログに残る）。未設定だとサーバーは起動しない。
+      # 呼び出し主体（監査ログに残る）。compose 経由では未設定なら local-user になる
+      # （コードを直接起動したときは未設定だと起動しない）。
       # 例: AGENT_PRINCIPAL=alice docker compose run --rm -T mcp
       AGENT_PRINCIPAL: ${AGENT_PRINCIPAL:-local-user}
       AGENT_ROLE: agent
