@@ -197,7 +197,7 @@ class Gateway:
             result = {"ok": False, "error": error, "error_code": error_code}
         if outcome == "denied" or error_code == "internal_error":
             # 理由文にはクライアントの入力（SQL の断片など）や例外の文面が入りうる。返す前にマスクする
-            screen_result(result, max_rows=MAX_ROWS)
+            trace.screened = screen_result(result, max_rows=MAX_ROWS).screened
 
         # 監査の error 欄（モジュール docstring「監査の error 欄」）
         if outcome == "denied":

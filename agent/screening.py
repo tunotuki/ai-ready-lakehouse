@@ -24,7 +24,11 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
-EMAIL_PATTERN = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
+# ローカル部の前に境界（lookbehind）を置く。境界が無いと、'@' の無い英数字の連続に対して
+# 開始位置ごとに末尾まで読んで戻るので二乗時間になる（100k 文字で 18 秒）。境界があると
+# 試すのは連続の先頭 1 か所だけになり、線形になる。マッチする範囲は境界なしと同じ
+# （最左一致の開始位置は、もともと連続の先頭だから）。
+EMAIL_PATTERN = re.compile(r"(?<![A-Za-z0-9._%+\-])[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
 # 日本の電話番号の代表的な書き方（ハイフン/スペース区切り / +81 / 10〜11 桁の連続）。
 # 前後が数字のときは当てない（ORD0000001 のような ID の一部に当てないため）。
 PHONE_PATTERN = re.compile(
@@ -41,7 +45,9 @@ _MAX_DEPTH = 8
 
 def mask_patterns(text: str) -> tuple[str, int]:
     """メール・電話番号をマスクし、(マスク後の文字列, 置き換えた件数) を返す。"""
-    text, n_email = EMAIL_PATTERN.subn("[email]", text)
+    n_email = 0
+    if "@" in text:  # '@' が無ければメールの正規表現は走らせない
+        text, n_email = EMAIL_PATTERN.subn("[email]", text)
     text, n_phone = PHONE_PATTERN.subn("[phone]", text)
     return text, n_email + n_phone
 
@@ -113,8 +119,24 @@ def screen_result(
     if isinstance(result.get("error"), str):
         result["error"] = s.text(result["error"], cell=False)
 
+    # 列名をマスクした結果が既存の列名と重なると、行の dict でキーが衝突して値が消える。
+    # 重なったら `[email]#2` のように番号を付けて区別する（元の列名 -> 新しい列名）
+    key_cache: dict[str, str] = {}
+    used: set[str] = set()
+
+    def column_name(key: str, *, count: bool) -> str:
+        if key in key_cache:
+            return key_cache[key]
+        masked = s.text(key, cell=False) if count else mask_patterns(key)[0]
+        name, i = masked, 2
+        while name in used:
+            name, i = f"{masked}#{i}", i + 1
+        used.add(name)
+        key_cache[key] = name
+        return name
+
     if isinstance(result.get("columns"), list):
-        result["columns"] = [s.text(str(c), cell=False) for c in result["columns"]]
+        result["columns"] = [column_name(str(c), count=True) for c in result["columns"]]
 
     rows = result.get("rows")
     if isinstance(rows, list):
@@ -125,18 +147,13 @@ def screen_result(
         # 行の dict のキー（= 列名）もマスクするが、件数は上の `columns` で 1 列 1 回だけ数える
         # （行ごとに数えると件数が膨らむ）
         screened_rows = []
-        key_cache: dict[str, str] = {}
         for row in rows:
             if not isinstance(row, dict):
                 screened_rows.append(s.value(row))
                 continue
             new_row = {}
             for k, v in row.items():
-                key = str(k)
-                if key not in key_cache:
-                    masked_key, _ = mask_patterns(key)
-                    key_cache[key] = masked_key
-                new_row[key_cache[key]] = s.value(v)
+                new_row[column_name(str(k), count=False)] = s.value(v)
             screened_rows.append(new_row)
         result["rows"] = screened_rows
         result["row_count"] = len(screened_rows)
