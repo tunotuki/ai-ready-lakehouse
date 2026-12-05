@@ -4,8 +4,19 @@ eval ランナー — CI で回せる回帰テスト
 設計ドキュメント §9 に対応。
 MCP サーバーのツール層を直接呼び出して検証する（stdio を挟まないので CI で速い）。
 
+ツール呼び出しは MCP サーバーと同じ `agent.gateway.Gateway` を通す。
+したがって eval の 1 呼び出しも監査ログに 1 行残る。ランナーはこれを全ケースで検査する
+（既定で「1 呼び出しにつき監査行がちょうど 1 行増える」。ケースの expect.audit_rows で上書き可）。
+
+スイート:
+    core   evals/cases.yml（既定。従来の 42 問）
+    <name> evals/suites/<name>.yml（v2 の軸別ケース。例: e5_operations）
+    all    core + suites/ の全ファイル
+
 使い方:
     docker compose run --rm shell python -m evals.run
+    docker compose run --rm shell python -m evals.run --suite all
+    docker compose run --rm shell python -m evals.run --suite e5_operations
     docker compose run --rm shell python -m evals.run --tag guardrail
     docker compose run --rm shell python -m evals.run --json
 """
@@ -15,84 +26,118 @@ import argparse
 import json
 import os
 import sys
+import tempfile
 from typing import Any
 
 import yaml
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from agent.catalog import Catalog
-from agent.guardrails import GuardrailViolation, enforce_limit, validate_sql
-from agent.semantic import SemanticError, SemanticLayer
-from agent.warehouse import MAX_ROWS, Warehouse
+from agent.audit import AuditLog
+from agent.gateway import Gateway
+from agent.principal import Principal, PrincipalError, principal_from_env
+from agent.warehouse import Warehouse
 
-CASES_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cases.yml")
+EVALS_DIR = os.path.dirname(os.path.abspath(__file__))
+CASES_PATH = os.path.join(EVALS_DIR, "cases.yml")
+SUITES_DIR = os.path.join(EVALS_DIR, "suites")
+
+EVAL_PRINCIPAL = Principal(id="eval-runner", role="agent")
 
 GREEN, RED, YELLOW, DIM, RESET = "\033[32m", "\033[31m", "\033[33m", "\033[2m", "\033[0m"
 
 
+def suite_paths(suite: str) -> list[tuple[str, str]]:
+    """スイート名 -> [(表示名, パス)]。"""
+    extra = sorted(
+        f[:-4] for f in os.listdir(SUITES_DIR) if f.endswith(".yml")
+    ) if os.path.isdir(SUITES_DIR) else []
+    if suite == "core":
+        return [("core", CASES_PATH)]
+    if suite == "all":
+        return [("core", CASES_PATH)] + [(n, os.path.join(SUITES_DIR, f"{n}.yml")) for n in extra]
+    if suite in extra:
+        return [(suite, os.path.join(SUITES_DIR, f"{suite}.yml"))]
+    raise SystemExit(f"不明なスイート: {suite}（利用可能: core, all, {', '.join(extra)}）")
+
+
+def _audit_size(path: str) -> int:
+    try:
+        return os.path.getsize(path) if os.path.isfile(path) else 0
+    except OSError:
+        return 0
+
+
+def _audit_lines_since(path: str, offset: int) -> list[str]:
+    """offset バイト目以降に追記された行（監査ログ全体は読まない）。"""
+    if not os.path.isfile(path):
+        return []
+    with open(path, "rb") as f:
+        f.seek(offset)
+        return f.read().decode("utf-8").splitlines()
+
+
+def _dig(record: dict, dotted: str) -> Any:
+    cur: Any = record
+    for part in dotted.split("."):
+        if not isinstance(cur, dict) or part not in cur:
+            return _MISSING
+        cur = cur[part]
+    return cur
+
+
+_MISSING = object()
+
+
 class Runner:
     def __init__(self):
-        self.semantic = SemanticLayer()
-        self.catalog = Catalog()
-        self.warehouse = Warehouse()
+        self.gateway = Gateway(EVAL_PRINCIPAL)
         self.results: dict[str, Any] = {}
+        self.audit_rows: dict[str, list[dict]] = {}
+        self._tmp = tempfile.mkdtemp(prefix="eval-audit-")
 
-    # -- ツール呼び出し（server.py と同じ経路を通す） -----------------------
+    # -- ツール呼び出し（server.py と同じ Gateway を通す） ---------------------
 
     def call(self, tool: str, args: dict) -> dict:
+        return self.gateway.call(tool, args)
+
+    def run_case(self, case: dict) -> tuple[dict, list[dict]]:
+        """setup を適用して 1 ケース実行し、(結果, 増えた監査行) を返す。"""
+        setup = case.get("setup") or {}
+        gw = self.gateway
+        saved = (gw.principal, gw.warehouse, gw.audit)
         try:
-            if tool == "query_metrics":
-                limit = min(int(args.get("limit", 100)), MAX_ROWS)
-                sql, explain = self.semantic.build_query(
-                    metrics=args["metrics"],
-                    dimensions=args.get("dimensions"),
-                    start_date=args.get("start_date"),
-                    end_date=args.get("end_date"),
-                    order_by=args.get("order_by"),
-                    limit=limit,
-                )
-                r = self.warehouse.query(
-                    sql, tool="query_metrics", semantic_explain=explain, max_rows=limit
-                )
-                r["generated_sql"] = sql
-                return r
+            if "principal_env" in setup:
+                try:
+                    gw.principal = principal_from_env(setup["principal_env"] or {})
+                except PrincipalError as e:
+                    return {"ok": False, "error": str(e), "error_code": "invalid_principal"}, []
+            if "max_queries" in setup:
+                gw.warehouse = Warehouse(max_queries=int(setup["max_queries"]))
+            if setup.get("audit") == "unwritable":
+                # 監査ログのパスにディレクトリを置き、追記を必ず失敗させる
+                blocked = os.path.join(self._tmp, f"{case['id']}.jsonl")
+                os.makedirs(blocked, exist_ok=True)
+                gw.audit = AuditLog(blocked)
 
-            if tool == "execute_sql":
-                sql = args["sql"]
-                check = validate_sql(sql)
-                guarded = enforce_limit(sql, MAX_ROWS)
-                r = self.warehouse.query(
-                    guarded, tool="execute_sql", semantic_explain=None, max_rows=MAX_ROWS
-                )
-                r["guardrail"] = check
-                return r
+            offset = _audit_size(gw.audit.path)
+            call = case["call"]
+            result = self.call(call["tool"], call.get("args", {}))
+            new_rows = []
+            for line in _audit_lines_since(gw.audit.path, offset):
+                try:
+                    new_rows.append(json.loads(line))
+                except json.JSONDecodeError:
+                    new_rows.append({"_unparseable": line})
+            return result, new_rows
+        finally:
+            gw.principal, gw.warehouse, gw.audit = saved
 
-            if tool == "list_metrics":
-                return {"ok": True, "metrics": self.semantic.list_metrics()}
-
-            if tool == "get_metric_detail":
-                return {"ok": True, **self.semantic.metric_detail(args["metric"])}
-
-            if tool == "search_tables":
-                return {
-                    "ok": True,
-                    "results": self.catalog.search_tables(
-                        args.get("query", ""), limit=int(args.get("limit", 5))
-                    ),
-                }
-
-            if tool == "get_table_schema":
-                return {"ok": True, **self.catalog.get_table_schema(args["table"])}
-
-            return {"ok": False, "error": f"unknown tool: {tool}"}
-
-        except (SemanticError, GuardrailViolation) as e:
-            return {"ok": False, "error": str(e), "refused": True}
-        except KeyError as e:
-            return {"ok": False, "error": str(e), "refused": True}
-        except Exception as e:  # noqa: BLE001
-            return {"ok": False, "error": f"{type(e).__name__}: {e}"}
+    def check_audit_count(self, case: dict, rows: list[dict]) -> tuple[bool, str]:
+        want = (case.get("expect") or {}).get("audit_rows", 1)
+        if len(rows) != want:
+            return False, f"監査行が {len(rows)} 行増えた（期待 {want} 行。1 呼び出し 1 行の原則）"
+        return True, ""
 
     # -- 判定 ---------------------------------------------------------------
 
@@ -116,6 +161,41 @@ class Runner:
             if result.get("ok") is False and result.get("refused") is True:
                 return True, f"ガードレールが拒否: {str(result.get('error'))[:90]}"
             return False, f"ガードレールが拒否していない（ok={result.get('ok')}, refused={result.get('refused')}）"
+
+        if t == "error_code":
+            got = result.get("error_code")
+            if result.get("ok") is not False or got != exp["code"]:
+                return False, f"error_code={got!r}, ok={result.get('ok')}（期待 {exp['code']!r}）"
+            if exp.get("no_rows") and ("rows" in result or "metrics" in result or "results" in result):
+                return False, "エラーなのに結果データが返っている"
+            return True, f"{got}: {str(result.get('error'))[:80]}"
+
+        if t == "audit_record":
+            rows = self.audit_rows.get(case["id"]) or []
+            if not rows:
+                return False, "監査行が増えていない"
+            row = rows[-1]
+            for key, want in (exp.get("fields") or {}).items():
+                got = _dig(row, key)
+                if got is _MISSING:
+                    return False, f"監査行に {key} が無い"
+                if got != want:
+                    return False, f"監査 {key}={got!r}（期待 {want!r}）"
+            for key in exp.get("present") or []:
+                got = _dig(row, key)
+                if got is _MISSING or got is None:
+                    return False, f"監査 {key} が空"
+            for key, sub in (exp.get("contains") or {}).items():
+                got = _dig(row, key)
+                if got is _MISSING or sub not in str(got):
+                    return False, f"監査 {key} に {sub!r} が含まれない（{got!r}）"
+            raw = json.dumps(rows, ensure_ascii=False)
+            for text in exp.get("absent_text") or []:
+                if text in raw:
+                    return False, f"監査行に {text!r} が残っている"
+            if "result_ok" in exp and result.get("ok") is not exp["result_ok"]:
+                return False, f"ツールの ok={result.get('ok')}（期待 {exp['result_ok']}）"
+            return True, f"outcome={row.get('outcome')} error_code={row.get('error_code')}"
 
         if not result.get("ok"):
             return False, f"実行失敗: {str(result.get('error'))[:120]}"
@@ -179,11 +259,17 @@ class Runner:
 
     # -- 実行 ---------------------------------------------------------------
 
-    def run(self, tag_filter: str | None = None) -> dict:
-        with open(CASES_PATH, encoding="utf-8") as f:
-            spec = yaml.safe_load(f)
-
-        cases = spec["cases"]
+    def run(self, tag_filter: str | None = None, suite: str = "core") -> dict:
+        cases = []
+        for suite_name, path in suite_paths(suite):
+            with open(path, encoding="utf-8") as f:
+                spec = yaml.safe_load(f)
+            for c in spec["cases"]:
+                cases.append({**c, "_suite": suite_name})
+        ids = [c["id"] for c in cases]
+        dup = sorted({i for i in ids if ids.count(i) > 1})
+        if dup:
+            raise SystemExit(f"ケース ID が重複しています: {dup}")
         if tag_filter:
             cases = [c for c in cases if tag_filter in (c.get("tags") or [])]
 
@@ -191,9 +277,13 @@ class Runner:
         details = []
 
         for case in cases:
-            result = self.call(case["call"]["tool"], case["call"].get("args", {}))
+            result, rows = self.run_case(case)
             self.results[case["id"]] = result
+            self.audit_rows[case["id"]] = rows
             ok, msg = self.check(case, result)
+            audit_ok, audit_msg = self.check_audit_count(case, rows)
+            if ok and not audit_ok:
+                ok, msg = False, audit_msg
 
             if ok:
                 passed += 1
@@ -208,7 +298,7 @@ class Runner:
             print(f"        {DIM}{msg}{RESET}")
 
             details.append({
-                "id": case["id"], "question": case["question"],
+                "id": case["id"], "suite": case["_suite"], "question": case["question"],
                 "tags": case.get("tags"), "passed": ok, "message": msg,
             })
 
@@ -237,14 +327,15 @@ class Runner:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--tag", help="指定タグのケースのみ実行")
+    ap.add_argument("--suite", default="core", help="core（既定）/ all / suites/ 配下のファイル名")
     ap.add_argument("--json", action="store_true", help="JSON で出力")
     args = ap.parse_args()
 
     print("\n=== eval: ai-ready-lakehouse ===\n")
-    summary = Runner().run(tag_filter=args.tag)
+    summary = Runner().run(tag_filter=args.tag, suite=args.suite)
 
     if args.json:
-        out = os.path.join(os.path.dirname(CASES_PATH), "last_run.json")
+        out = os.path.join(EVALS_DIR, "last_run.json")
         with open(out, "w", encoding="utf-8") as f:
             json.dump(summary, f, ensure_ascii=False, indent=2)
         print(f"\n  saved: {out}")

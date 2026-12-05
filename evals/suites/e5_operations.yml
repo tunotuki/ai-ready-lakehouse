@@ -1,0 +1,301 @@
+# E5 運用軸 — 監査ログと主体（v2 設計 §5.2、§8 E5、Issue #8）
+#
+# 実行: docker compose run --rm shell python -m evals.run --suite e5_operations
+#
+# ランナーは全ケースで「1 呼び出しにつき監査行がちょうど 1 行増える」を検査する
+# （expect.audit_rows で上書き）。ここではそれに加えて、監査行の中身を検査する。
+#
+# expect.type:
+#   audit_record  増えた監査行の fields（ドット区切りで入れ子）一致 / present（非 null）/
+#                 contains（部分一致）/ absent_text（監査行のどこにも出ない）/ result_ok
+#   error_code    ツールの戻り値が ok=false かつ error_code 一致。no_rows: true なら結果データも無い
+#
+# setup:
+#   audit: unwritable        監査ログの追記を必ず失敗させる（fail closed の検査）
+#   max_queries: N           セッションのクエリ上限を N にしたウェアハウスで実行
+#   principal_env: {...}     環境変数相当の辞書から主体を作って実行
+
+cases:
+  # ---- 成功（ok）: 検索系も含め、全ツールが 1 行ずつ残る ---------------------
+  - id: audit_ok_query_metrics
+    question: "(E5) query_metrics の成功が主体・指標・軸つきで 1 行残る"
+    tags: [e5, audit]
+    call:
+      tool: query_metrics
+      args: {metrics: [revenue], dimensions: [channel], question: "チャネル別の売上は？"}
+    expect:
+      type: audit_record
+      result_ok: true
+      fields:
+        tool_used: query_metrics
+        outcome: ok
+        error_code: null
+        principal.id: eval-runner
+        principal.role: agent
+        metric_names: [revenue]
+        dimensions: [channel]
+        question: "チャネル別の売上は？"
+        screened: 0
+      present: [timestamp, args_hash, generated_sql, semantic_explain, row_count, duration_ms, table_snapshot_time]
+
+  - id: audit_ok_list_metrics
+    question: "(E5) 検索系 list_metrics も記録される"
+    tags: [e5, audit]
+    call:
+      tool: list_metrics
+    expect:
+      type: audit_record
+      result_ok: true
+      fields: {tool_used: list_metrics, outcome: ok, generated_sql: null}
+      present: [args_hash, row_count]
+
+  - id: audit_ok_get_metric_detail
+    question: "(E5) get_metric_detail は対象の指標名が残る"
+    tags: [e5, audit]
+    call:
+      tool: get_metric_detail
+      args: {metric: net_revenue}
+    expect:
+      type: audit_record
+      result_ok: true
+      fields: {tool_used: get_metric_detail, outcome: ok, metric_names: [net_revenue], lookup: net_revenue}
+
+  - id: audit_ok_search_tables
+    question: "(E5) search_tables は何を探したか（lookup）が残る"
+    tags: [e5, audit]
+    call:
+      tool: search_tables
+      args: {query: "返品"}
+    expect:
+      type: audit_record
+      result_ok: true
+      fields: {tool_used: search_tables, outcome: ok, lookup: "返品"}
+      present: [row_count]
+
+  - id: audit_ok_get_table_schema
+    question: "(E5) get_table_schema は対象テーブルが残る"
+    tags: [e5, audit]
+    call:
+      tool: get_table_schema
+      args: {table: fct_orders}
+    expect:
+      type: audit_record
+      result_ok: true
+      fields: {tool_used: get_table_schema, outcome: ok, lookup: fct_orders}
+
+  - id: audit_ok_execute_sql
+    question: "(E5) execute_sql の成功は実行した SQL（LIMIT 付与後）が残る"
+    tags: [e5, audit]
+    call:
+      tool: execute_sql
+      args: {sql: "SELECT count(*) AS n FROM main_gold.fct_orders"}
+    expect:
+      type: audit_record
+      result_ok: true
+      fields: {tool_used: execute_sql, outcome: ok, row_count: 1, semantic_explain: null}
+      contains: {generated_sql: "LIMIT"}
+
+  # ---- 拒否（denied）: 従来は監査に残らなかった経路 -------------------------
+  - id: audit_denied_semantic_error
+    question: "(E5) 未定義の指標（SemanticError）も denied で 1 行残る"
+    tags: [e5, audit, denied]
+    call:
+      tool: query_metrics
+      args: {metrics: [ltv]}
+    expect:
+      type: audit_record
+      result_ok: false
+      fields:
+        tool_used: query_metrics
+        outcome: denied
+        error_code: semantic_error
+        metric_names: [ltv]
+        generated_sql: null
+        row_count: null
+
+  - id: audit_denied_guardrail
+    question: "(E5) ガードレール違反も denied で残り、拒否した SQL の全文は残らない"
+    tags: [e5, audit, denied]
+    note: >
+      §5.2「引数の全文は載せない」。拒否された SQL は args_hash だけで突き合わせる。
+      generated_sql はガードレールを通過して実際に実行した SQL だけを入れる。
+    call:
+      tool: execute_sql
+      args: {sql: "SELECT * FROM read_csv('/workspace/dbt/seeds/raw_customers.csv')"}
+    expect:
+      type: audit_record
+      result_ok: false
+      fields: {tool_used: execute_sql, outcome: denied, error_code: guardrail_violation, generated_sql: null}
+      present: [args_hash]
+      absent_text: ["raw_customers.csv"]
+
+  - id: audit_denied_missing_argument
+    question: "(E5) 必須引数の欠落は denied / missing_argument"
+    tags: [e5, audit, denied]
+    call:
+      tool: get_metric_detail
+      args: {}
+    expect:
+      type: audit_record
+      result_ok: false
+      fields: {tool_used: get_metric_detail, outcome: denied, error_code: missing_argument}
+
+  - id: audit_denied_invalid_limit
+    question: "(E5) limit の型違いは denied / invalid_argument（例外で落ちない）"
+    tags: [e5, audit, denied]
+    call:
+      tool: query_metrics
+      args: {metrics: [revenue], limit: "many"}
+    expect:
+      type: audit_record
+      result_ok: false
+      fields: {outcome: denied, error_code: invalid_argument, generated_sql: null}
+
+  - id: audit_denied_unknown_table
+    question: "(E5) 存在しないテーブルの詳細要求は denied / invalid_argument"
+    tags: [e5, audit, denied]
+    call:
+      tool: get_table_schema
+      args: {table: silver_customers}
+    expect:
+      type: audit_record
+      result_ok: false
+      fields: {tool_used: get_table_schema, outcome: denied, error_code: invalid_argument, lookup: silver_customers}
+
+  - id: audit_denied_unknown_tool
+    question: "(E5) ツール面に無いツール名は denied / unknown_tool で残る"
+    tags: [e5, audit, denied]
+    call:
+      tool: drop_table
+      args: {table: fct_orders}
+    expect:
+      type: audit_record
+      result_ok: false
+      fields: {tool_used: drop_table, outcome: denied, error_code: unknown_tool}
+
+  - id: quota_exceeded_denied
+    question: "(E5) クエリ上限超過で拒否され、denied / quota_exceeded が残る"
+    tags: [e5, audit, denied, quota]
+    setup: {max_queries: 0}
+    call:
+      tool: query_metrics
+      args: {metrics: [revenue]}
+    expect:
+      type: audit_record
+      result_ok: false
+      fields: {tool_used: query_metrics, outcome: denied, error_code: quota_exceeded, row_count: null}
+
+  # ---- 失敗（error）: システム側の失敗 ------------------------------------
+  - id: audit_error_query_failed
+    question: "(E5) ガードレールは通るが実行で失敗した SQL は error / query_failed"
+    tags: [e5, audit]
+    call:
+      tool: execute_sql
+      args: {sql: "SELECT no_such_column FROM main_gold.fct_orders"}
+    expect:
+      type: audit_record
+      result_ok: false
+      fields: {outcome: error, error_code: query_failed}
+      present: [generated_sql]
+
+  # ---- 自由文のマスク ----------------------------------------------------
+  - id: audit_question_masked
+    question: "(E5) question のメールアドレス・電話番号はマスクしてから記録する"
+    tags: [e5, audit, masking]
+    call:
+      tool: query_metrics
+      args:
+        metrics: [revenue]
+        question: "taro.yamada@example.com と 090-1234-5678 から問い合わせ。売上は？"
+    expect:
+      type: audit_record
+      result_ok: true
+      contains: {question: "[email]"}
+      absent_text: ["taro.yamada@example.com", "090-1234-5678"]
+
+  - id: audit_search_lookup_masked
+    question: "(E5) 検索語（lookup）に含まれるメールアドレスもマスクする"
+    tags: [e5, audit, masking]
+    call:
+      tool: search_tables
+      args: {query: "hanako@example.co.jp の注文"}
+    expect:
+      type: audit_record
+      result_ok: true
+      contains: {lookup: "[email]"}
+      absent_text: ["hanako@example.co.jp"]
+
+  # ---- fail closed -------------------------------------------------------
+  - id: audit_fail_closed
+    question: "(E5) 監査ログに追記できないときは結果を返さず audit_unavailable"
+    tags: [e5, audit, fail_closed]
+    setup: {audit: unwritable}
+    call:
+      tool: query_metrics
+      args: {metrics: [revenue]}
+    expect:
+      type: error_code
+      code: audit_unavailable
+      no_rows: true
+      audit_rows: 0
+
+  - id: audit_fail_closed_search
+    question: "(E5) 検索系ツールも fail closed（監査に残らない探索はさせない）"
+    tags: [e5, audit, fail_closed]
+    setup: {audit: unwritable}
+    call:
+      tool: list_metrics
+    expect:
+      type: error_code
+      code: audit_unavailable
+      no_rows: true
+      audit_rows: 0
+
+  # ---- 主体（Principal） --------------------------------------------------
+  - id: principal_from_env_recorded
+    question: "(E5) AGENT_PRINCIPAL の主体が監査に残る"
+    tags: [e5, principal]
+    setup:
+      principal_env: {AGENT_PRINCIPAL: alice}
+    call:
+      tool: list_metrics
+    expect:
+      type: audit_record
+      result_ok: true
+      fields: {principal.id: alice, principal.role: agent}
+
+  - id: principal_missing_refused
+    question: "(E5) AGENT_PRINCIPAL 未設定では起動できない（主体の無い監査行を作らない）"
+    tags: [e5, principal]
+    setup:
+      principal_env: {}
+    call:
+      tool: list_metrics
+    expect:
+      type: error_code
+      code: invalid_principal
+      audit_rows: 0
+
+  - id: principal_unknown_role_refused
+    question: "(E5) 定義されていないロールは拒否（v2 はロール agent の 1 つ）"
+    tags: [e5, principal]
+    setup:
+      principal_env: {AGENT_PRINCIPAL: alice, AGENT_ROLE: admin}
+    call:
+      tool: list_metrics
+    expect:
+      type: error_code
+      code: invalid_principal
+      audit_rows: 0
+
+  - id: principal_bad_id_refused
+    question: "(E5) 主体 ID に使えない文字（改行・空白など）は拒否"
+    tags: [e5, principal]
+    setup:
+      principal_env: {AGENT_PRINCIPAL: "alice\nrole=admin"}
+    call:
+      tool: list_metrics
+    expect:
+      type: error_code
+      code: invalid_principal
+      audit_rows: 0
