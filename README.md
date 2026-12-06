@@ -4,6 +4,7 @@ LLMエージェントが安全に問い合わせできるデータ基盤の**動
 
 Docker で `docker compose run --rm dbt && docker compose run --rm shell python -m evals.run` すれば、
 サンプルデータの生成からエージェント経由のクエリ、評価まで一周する。
+v2（[設計文書](docs/design/v2-ontology-reflection.md)の P0〜P6）の評価は `--suite all` で 5 軸（E1〜E5）190 ケースを回す。
 
 これは調査レポート（[設計ドキュメント](#設計の背景)）で結論した設計を、
 実際に動かして検証するためのリファレンス実装。
@@ -66,9 +67,13 @@ docker compose run --rm dbt
 
 # 4. eval 実行
 docker compose run --rm shell python -m evals.run
+
+# 5. v2 の全スイート（core + E1〜E5）と、射影の再生成の実測（E5）
+docker compose run --rm shell python -m evals.run --suite all
+docker compose run --rm -T shell python -m evals.regen
 ```
 
-期待される出力:
+期待される出力（4.）:
 
 ```
   44/44 passed (100.0%)
@@ -79,6 +84,10 @@ docker compose run --rm shell python -m evals.run
     metadata             3/3
     ...
 ```
+
+`--suite all` は最後に `190/190 passed (100.0%)` とスイート別の集計（`core 44/44`、`e1_metadata 9/9` …）を出す。
+`evals.regen` は `dbt build` を 2 回続けて実行し、`OK  2 回とも ERROR=0・120 秒以内（…秒）、指紋はすべて一致` で終わる。
+1 のサンプルデータ生成は `docker compose run --rm shell python scripts/generate_seed_data.py` でもよい（2 の後に）。
 
 v1 時代の `warehouse/dev.duckdb` と `warehouse/audit.jsonl` が残っていたら、もう使われない（削除してよい）。
 
@@ -336,13 +345,30 @@ warehouse/agent/agent.duckdb  agent_gold.<表>。gold の sensitivity=public の
 v2 の軸別ケースは `evals/suites/<axis>.yml` に置く（既定の実行は従来どおり `cases.yml` の 44 問）。
 
 ```bash
-docker compose run --rm shell python -m evals.run --suite all            # core + 全スイート
-docker compose run --rm shell python -m evals.run --suite e3_tool_surface # ツール面（生SQLの分離・引数検証・スクリーニング）
-docker compose run --rm shell python -m evals.run --suite e5_operations  # 運用軸（監査・主体）
-docker compose run --rm shell python -m evals.run --suite e4_enforcement # 強制（L5 の射影・接続の硬化・見えるが読めない）
-docker compose run --rm shell python -m evals.run --suite e1_metadata    # メタデータ（description・sensitivity・リネージ）
-docker compose run --rm shell python -m evals.run --suite e2_ontology    # 用語集・型付き関係・find_context
+docker compose run --rm shell python -m evals.run --suite all            # core + 全スイート（190 ケース、スイート別の集計つき）
+docker compose run --rm shell python -m evals.run --suite e1_metadata    # E1 メタデータ（description・sensitivity・リネージ）      9
+docker compose run --rm shell python -m evals.run --suite e2_ontology    # E2 用語集・型付き関係・find_context                     18
+docker compose run --rm shell python -m evals.run --suite e3_tool_surface # E3 ツール面（生SQLの分離・引数検証・スクリーニング・カナリア） 52
+docker compose run --rm shell python -m evals.run --suite e4_enforcement # E4 強制（L5 の射影・接続の硬化・見えるが読めない）       32
+docker compose run --rm shell python -m evals.run --suite e5_operations  # E5 運用（監査・主体・fail closed・全体のスイープ）       35
+docker compose run --rm -T shell python -m evals.regen                   # E5 射影の再生成の所要時間・冪等性（warehouse を書き換える）
 ```
+
+#### 評価の対応表（v2 設計 §8.2、Issue #21）
+
+設計 §8.2 の各行をどのケースが担うかは `evals/coverage.yml` に書いてあり、lint `eval_coverage` が検査する
+（参照するケースが実在する・全軸に行がある・各スイートに「期待する失敗」のケースがある・全 lint がどこかのケースから呼ばれる・
+全ツールが `call` のケースとカナリア・監査の両スイープに出る）。ケースを消す、ツールを足して配線を忘れる、のどちらでも失敗する。
+
+| 軸 | v1 の状態 | v2 で測っていること | 主なケース |
+|---|---|---|---|
+| E1 技術メタデータ | grain・落とし穴の 3 問だけ | gold の全列の description と sensitivity、manifest の表レベルリネージ（silver・bronze まで辿れる）、manifest 無しの挙動 | `lint_gold_columns_documented`、`e1_lineage_revenue`、`e1_no_manifest_search_tables` |
+| E2 ビジネス意味 | 同義語 1 問、`should_refuse` 4 問 | 同義語・表記ゆれで用語が引ける、`revenue` と `net_revenue` を混同しない、型付き関係が辿れ未定義の関係は返さない、参照切れは起動失敗 | `e2_synonym_*`、`e2_net_revenue_distinct`、`e2_relation_is_a`、`lint_context_refs_exist` |
+| E3 AI からの利用 | ツール層の直接呼び出し | 既定のツール面が 6 個で生 SQL・書き込み系が無い、全ツールの引数検証、戻り値のスクリーニング、全ツールの戻り値にカナリアが出ない | `e3_default_surface_exact`、`e3_args_*`、`e3_screen_*`、`lint_canary_absent_all_tools` |
+| E4 ガバナンスの強制力 | SQL の形の検査 8 問 | AST を通さない SQL を DuckDB 自身が拒否する（ファイル読み取り・ATTACH・設定の巻き戻し）、機微列が接続に無い、見えるが読めない、カタログの許可リスト | `l5_conn_*`、`p5_schema_pii_not_queryable`、`lint_catalog_entry_allowlist` |
+| E5 運用 | 無し | 全ツール × 成功・拒否・追記失敗で監査が 1 呼び出し 1 行・同じキー集合（fail closed）、主体、クエリ上限、マスク、射影の再生成が閾値内で冪等 | `lint_audit_all_tools_outcomes`、`audit_*`、`principal_*`、`evals.regen` |
+
+測っていないもの: **LLM を繋いだツール選択の正解率**（§8.2 で「任意・CI 外」）。対応表では `status: deferred` として理由つきで残している。
 
 ランナーは全ケースで「1 呼び出しにつき監査行がちょうど 1 行増える」も検査する。
 ケースはツール呼び出し（`call:`）のほか、エージェントの接続に AST を通さず SQL を直接投げる `connection:`
@@ -376,7 +402,7 @@ docker compose run --rm shell python -m evals.run --suite e2_ontology    # 用�
 （[v2 設計 §5.2](docs/design/v2-ontology-reflection.md)）。MCP サーバーも eval ランナーも同じゲートウェイを通る。
 
 - 成功（`ok`）だけでなく、**拒否（`denied`）も失敗（`error`）も残る**。ガードレール違反・未定義の指標・クォータ超過・引数の誤り・不明なツール名も 1 行。
-- 検索系（`list_metrics` / `get_metric_detail` / `search_tables` / `get_table_schema`）も残る。何を探したかは `lookup`。
+- 検索系（`list_metrics` / `get_metric_detail` / `search_tables` / `get_table_schema` / `find_context`）も残る。何を探したかは `lookup`。
 - 呼び出し主体は `principal`（`id` と `role`）。ローカルでは環境変数 `AGENT_PRINCIPAL` で与える（stdio の MCP には認証が無いため）。未設定・不正な値ならサーバーは起動しない。ロールは `agent` の 1 つだけ。
 - 引数の全文は載せず `args_hash`（正規化 JSON の SHA-256）だけを残す。`generated_sql` は意味層が組んだ SQL、またはガードレールを通過して実際に実行した SQL だけ。拒否された生 SQL の本文は残らない。
 - 拒否（`denied`）の `error` 欄は `error_code` ごとの定型文だけ（ガードレール違反は `ガードレール違反: parse_error` のように種別つき）。エージェントに返すエラー文には SQL の断片や指定された名前が入りうるので、監査には書かない。`internal_error` は例外の型名だけ（詳細は stderr）。
@@ -385,6 +411,9 @@ docker compose run --rm shell python -m evals.run --suite e2_ontology    # 用�
 - 引数の型違い・上限超え・未知の引数（`metrics` の要素が文字列でない など）は `denied` / `invalid_argument`（§3）。
 - `generated_sql` は全文を残すが、リテラルに入ったメールアドレス・電話番号はマスクする。
 - **追記に失敗したら、ツールは結果を返さず `audit_unavailable` を返す（fail closed）。** 監査に残らない回答は出さない。
+- 上の約束は、ケースとは別に lint `audit_all_tools_outcomes` がツール一覧（`agent.tools.ALL_TOOL_NAMES`）から呼び出しを組み立てて
+  全ツールで確かめる（成功・未知キーの拒否・既定面の生 SQL の拒否・不明なツール・追記失敗）。監査行のキー集合が `AUDIT_FIELDS` と一致し、
+  呼び出しによって変わらないことも見る。ツールを足して `evals/lints.py` の `AUDIT_SWEEP_ARGS` に足し忘れると失敗する。
 
 | フィールド | 内容 |
 |---|---|
@@ -456,7 +485,9 @@ evalはこれらを検出できることを確認している。
 └── evals/
     ├── cases.yml        44問（core）
     ├── suites/          v2 の軸別ケース（e1_metadata / e2_ontology / e3_tool_surface / e4_enforcement / e5_operations）
+    ├── coverage.yml     評価の対応表（v2 設計 §8.2 の各行 → ケース ID。lint eval_coverage が検査）
     ├── lints.py         lint ケースの検査
+    ├── regen.py         E5 射影の再生成の実測（dbt build ×2 の所要時間・指紋の一致）
     └── run.py           CI で回せるランナー
 ```
 
@@ -497,7 +528,10 @@ evalはこれらを検出できることを確認している。
 - **クエリタイムアウトは事後検出。** DuckDB がステートメント単位のタイムアウトを持たないため、
   実行後に閾値超過を警告している。本番では別プロセス + kill が必要。
 - **LLMを実際に繋いだ評価はしていない。** evalはツール層を直接叩いている。
-  「LLMが正しいツールを選べるか」は別途測る必要がある。
+  「LLMが正しいツールを選べるか」は別途測る必要がある（`evals/coverage.yml` に deferred として残している）。
+- **再生成の閾値 120 秒は、この規模の実測（`dbt build` 1 回 約 16〜21 秒、Docker Desktop on Windows）から余裕を持たせて置いた値。**
+  データ量や環境が変われば `--max-seconds` で変える。冪等性は agent.duckdb の内容とカタログの戻り値のハッシュで見ている（lake.duckdb 全体は見ない）。
+- **MCP サーバーは現在のイメージで起動しない（Issue #9）。** eval はゲートウェイを直接呼ぶので影響しないが、stdio 経由の起動は未確認。
 - スキーマ名が `main_gold` になるのは dbt-duckdb の仕様。他アダプタでは変わる。
   射影の `agent_gold` は `dbt/macros/generate_schema_name.sql` で接頭辞を外している。
 - **L5 の境界はコンテナのマウントに依存する。** DuckDB にロールが無いため、ファイルを渡さないことで強制している。
@@ -547,9 +581,21 @@ PR ごとに dbt ビルド + eval が走り、結果が artifact として残る
 | [#1](https://github.com/tunotuki/ai-ready-lakehouse/issues/1) | データの持ち方の選定（リレーショナル / ベクトル / グラフ） | 判断済み・記録 |
 | [#2](https://github.com/tunotuki/ai-ready-lakehouse/issues/2) | ベクトル検索の追加（ハイブリッド検索まで） | 条件付き保留 |
 | [#3](https://github.com/tunotuki/ai-ready-lakehouse/issues/3) | グラフの採用判断 | 見送り（条件を明記） |
-| [#4](https://github.com/tunotuki/ai-ready-lakehouse/issues/4) | v2 設計: オントロジー検証結果の反映（[設計文書](docs/design/v2-ontology-reflection.md)） | 設計レビュー待ち |
-| [#5](https://github.com/tunotuki/ai-ready-lakehouse/issues/5) | guardrails のファイル読み取りすり抜け | 修正済み（許可リスト方式。接続側の硬化は #13） |
+| [#4](https://github.com/tunotuki/ai-ready-lakehouse/issues/4) | v2 設計: オントロジー検証結果の反映（[設計文書](docs/design/v2-ontology-reflection.md)） | 採用（§9 の判断 1〜5 は推奨どおり）。P0〜P6 実装済み |
+| [#5](https://github.com/tunotuki/ai-ready-lakehouse/issues/5) | P0: guardrails のファイル読み取りすり抜け | 修正済み（許可リスト方式。接続側の硬化は #13） |
+| [#8](https://github.com/tunotuki/ai-ready-lakehouse/issues/8) | P1: 監査ログの再設計と Principal | 実装済み |
+| [#11](https://github.com/tunotuki/ai-ready-lakehouse/issues/11) | 意味層の start_date / end_date からの SQL 注入 | 修正済み（形式と実在日付を検証） |
 | [#13](https://github.com/tunotuki/ai-ready-lakehouse/issues/13) | P2: L5 強制（列の sensitivity・射影生成・agent.duckdb 分離・接続硬化） | 実装済み |
+| [#15](https://github.com/tunotuki/ai-ready-lakehouse/issues/15) | P3: ツール面（execute_sql の分離・引数スキーマ検証・戻り値スクリーニング） | 実装済み |
+| [#17](https://github.com/tunotuki/ai-ready-lakehouse/issues/17) | P4: L4b 用語集・関係 YAML、find_context、表レベルリネージ | 実装済み |
+| [#19](https://github.com/tunotuki/ai-ready-lakehouse/issues/19) | P5: カタログのエントリ許可リスト・queryable・カナリア | 実装済み |
+| [#21](https://github.com/tunotuki/ai-ready-lakehouse/issues/21) | P6: evals v2 の最終化（運用軸と全体のスイープ、評価の対応表） | 実装済み |
+| [#9](https://github.com/tunotuki/ai-ready-lakehouse/issues/9) | MCP サーバーが起動しない（mcp 1.19.0 と pydantic の非互換） | 未対応 |
+| — | P7: 本番差し替え（HTTP + OAuth の本人権限、ロール別射影、BigQuery 等へのマッピング、SKOS/Turtle 書き出し） | 未着手（設計 §7） |
+
+**OpenMetadata は入れていない（設計 §3.3、§9 判断 4）。** 用語集と関係は YAML（`catalog/`）で持つ。
+強制は増えず、最小 4 コンテナ・約 3.9GiB で単一 DuckDB の本リポジトリには過大なため。
+再検討条件: **2 つ目のデータ基盤を足すとき**、または**多段の関係問い合わせが実際に発生したとき**（#3 と同じ「質問が発生してから」の原則）。
 
 方針: **リレーショナル + 意味層を幹とする。** ベクトルとグラフは、
 実際にその種類の質問が発生してから追加する。
