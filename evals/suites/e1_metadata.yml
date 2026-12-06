@@ -8,6 +8,8 @@
 #
 # P4（Issue #17）: 表レベルのリネージ（manifest の depends_on、自動）と、手書きの列の由来
 # （relations.yml の derived_from）を find_context が別のキーで返す。manifest.json が無いときの挙動も固定する。
+#
+# P5（Issue #19）: 列の由来にも queryable（エージェントの接続で選べるか）を付ける。
 
 cases:
   - id: lint_gold_columns_documented
@@ -91,3 +93,28 @@ cases:
         term.metrics.0.table_lineage: null
         term.metrics.0.column_lineage.columns.0.sensitivity: null
       present: [lineage_unavailable, hint, term.relations.0]
+
+  # ---- 列の由来の queryable（P5、Issue #19） ----------------------------------
+  - id: e1_column_lineage_queryable
+    question: "(E1/P5) find_context の列の由来は sensitivity と queryable だけを持ち、値・列挙は持たない"
+    tags: [e1, lineage, find_context, p5]
+    call: {tool: find_context, args: {term: "売上"}}
+    expect:
+      type: result_fields
+      fields:
+        term.metrics.0.column_lineage.columns.0.sensitivity: public
+        term.metrics.0.column_lineage.columns.0.queryable: true
+      missing:
+        - term.metrics.0.column_lineage.columns.0.accepted_values
+        - term.metrics.0.column_lineage.columns.0.sample_values
+        - term.metrics.0.column_lineage.columns.0.profile
+
+  - id: e1_no_manifest_column_queryable_unknown
+    question: "(E1/P5) manifest.json が無いと列の queryable は分からない（null。true と見せない）"
+    tags: [e1, lineage, manifest, find_context, p5]
+    setup: {manifest: missing}
+    call: {tool: find_context, args: {term: "売上"}}
+    expect:
+      type: result_fields
+      fields:
+        term.metrics.0.column_lineage.columns.0.queryable: null
