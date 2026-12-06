@@ -396,8 +396,8 @@ def context_refs_exist() -> str:
 def context_cli_exit_code() -> str:
     """`python -m agent.context`（CI 用 lint、サーバーと同じ検査）は参照切れで終了コード 2。
 
-    MCP サーバー本体の起動は #9（mcp と pydantic の非互換）で今は確かめられないので、同じ
-    ContextCatalog の検査を単体で走らせる入口で確かめる。サーバーは同じ例外で終了コード 2 にする。
+    サーバーが同じ ContextCatalog の検査を使って終了コード 2 にすることを、単体で走らせる入口で確かめる
+    （サーバー本体を stdio で起動する検査は mcp_stdio_smoke）。
     """
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     ok = subprocess.run([sys.executable, "-m", "agent.context"], capture_output=True, text=True, timeout=60, cwd=root)
@@ -413,6 +413,58 @@ def context_cli_exit_code() -> str:
     _check(bad.returncode == 2, f"参照切れで終了コード {bad.returncode}（期待 2）: {bad.stderr[-300:]}")
     _check("metric:gross_profit" in bad.stderr, f"理由が stderr に無い: {bad.stderr[-300:]}")
     return f"本物は 0（{ok.stdout.strip()[:80]}）、存在しない指標を指すと 2"
+
+
+def mcp_stdio_smoke() -> str:
+    """`import mcp` と、stdio の MCP クライアントからの list_tools / call_tool が両エントリで通る。
+
+    eval ランナーはゲートウェイを直接呼ぶので `mcp` を import しない。依存の解決が壊れて
+    サーバーが起動しなくても eval は通ってしまう（Issue #9: pydantic 未固定で import mcp が失敗）。
+    実際に子プロセスで agent.server / agent.server_analyst を起動し、MCP クライアントで話しかけて確かめる。
+    監査ログは一時ファイルに向ける（本物の audit.jsonl は増やさない）。
+    """
+    try:
+        import mcp  # noqa: F401
+        from mcp import ClientSession, StdioServerParameters
+        from mcp.client.stdio import stdio_client
+    except Exception as e:  # noqa: BLE001 — 依存の非互換は ImportError 以外で出ることもある
+        raise LintFailed(f"import mcp に失敗: {type(e).__name__}: {e}") from None
+    import asyncio
+    import json as _json
+
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+    async def probe(module: str, env: dict[str, str]) -> tuple[list[str], dict]:
+        params = StdioServerParameters(command=sys.executable, args=["-m", module], env=env, cwd=root)
+        async with stdio_client(params) as (read, write):
+            async with ClientSession(read, write) as session:
+                await session.initialize()
+                tools = [t.name for t in (await session.list_tools()).tools]
+                res = await session.call_tool("list_metrics", {})
+                _check(not res.isError, f"{module}: call_tool(list_metrics) がエラー: {res.content}")
+                payload = _json.loads(res.content[0].text)
+        return tools, payload
+
+    out: list[str] = []
+    with tempfile.TemporaryDirectory() as d:
+        base = {**os.environ, "AUDIT_LOG_PATH": os.path.join(d, "audit.jsonl"), "AGENT_PRINCIPAL": "eval-smoke"}
+        base.pop(RAW_SQL_ENV, None)
+        for module, extra, want_sql in (
+            ("agent.server", {}, False),
+            ("agent.server_analyst", {RAW_SQL_ENV: "1"}, True),
+        ):
+            try:
+                tools, payload = asyncio.run(asyncio.wait_for(probe(module, {**base, **extra}), timeout=90))
+            except LintFailed:
+                raise
+            except BaseException as e:  # noqa: BLE001 — 起動失敗は接続断などの形で出る
+                raise LintFailed(f"{module}: stdio で list_tools / call_tool に失敗: {type(e).__name__}: {e}") from None
+            _check("list_metrics" in tools, f"{module}: list_tools に list_metrics が無い: {tools}")
+            _check(("execute_sql" in tools) == want_sql,
+                   f"{module}: execute_sql の有無が期待と違う（期待 {want_sql}）: {tools}")
+            _check(bool(payload), f"{module}: list_metrics の戻り値が空")
+            out.append(f"{module}: {len(tools)} ツール")
+    return "import mcp、stdio の list_tools / call_tool が通る（" + " / ".join(out) + "）"
 
 
 def semantic_independent_of_catalog() -> str:
@@ -875,6 +927,7 @@ LINTS: dict[str, Callable[[], str]] = {
         tool_schemas_strict,
         context_refs_exist,
         context_cli_exit_code,
+        mcp_stdio_smoke,
         semantic_independent_of_catalog,
         catalog_entry_allowlist,
         canary_absent_all_tools,
