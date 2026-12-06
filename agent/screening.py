@@ -24,11 +24,63 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
-# ローカル部の前に境界（lookbehind）を置く。境界が無いと、'@' の無い英数字の連続に対して
-# 開始位置ごとに末尾まで読んで戻るので二乗時間になる（100k 文字で 18 秒）。境界があると
-# 試すのは連続の先頭 1 か所だけになり、線形になる。マッチする範囲は境界なしと同じ
-# （最左一致の開始位置は、もともと連続の先頭だから）。
-EMAIL_PATTERN = re.compile(r"(?<![A-Za-z0-9._%+\-])[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
+# メールの「仕様」はこの正規表現（re.sub でのマッチ範囲がそのまま正解）。
+# ただし re でそのまま走らせると、'@' の無い英数字の連続に対して開始位置ごとに末尾まで
+# 読んで戻るので二乗時間になる（100k 文字で 18 秒）。lookbehind で開始位置を絞る案は、
+# 直前のマッチがローカル部の文字の途中で終わったとき（taro@example.com_hanako@example.com）
+# 2 つ目を取りこぼした（P3 レビュー round 2）。
+# そこで _email_spans が '@' を起点に同じ最左・貪欲の結果を線形時間で求める。
+# 同値性は evals の e3 ケースと、PR #16 に記録したランダム比較で確かめている。
+EMAIL_PATTERN = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
+_EMAIL_LOCAL_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._%+-")
+# '@' の直後から当てる（ドメイン部の文字に '@' は無いので、1 回の走査は次の '@' の手前で止まる）。
+_EMAIL_DOMAIN = re.compile(r"[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
+
+
+def _email_spans(text: str) -> list[tuple[int, int]]:
+    """EMAIL_PATTERN を左から重ならずに当てたときのマッチ範囲を、線形時間で返す。
+
+    EMAIL_PATTERN のローカル部の文字に '@' は含まれないので、開始位置 s からの
+    マッチは「s から続くローカル部の文字の連続が '@' で終わり、その後ろでドメイン部が
+    当たる」ときだけ成り立つ。同じ連続の中の開始位置はすべて同じ '@' に行き着くので、
+    最左一致の開始位置は「連続の先頭（ただし直前のマッチの終わりより後ろ）」になる。
+    ドメイン部は re と同じ貪欲・後戻りの規則で _EMAIL_DOMAIN が決める。
+    後ろ向きの走査は直前の '@' かマッチの終わりで止まり、ドメイン部の走査は次の '@' で
+    止まるので、各文字を読む回数は定数回に収まる。
+    """
+    spans: list[tuple[int, int]] = []
+    pos = 0  # 直前のマッチの終わり。次のマッチはここより前から始まらない
+    at = text.find("@")
+    while at != -1:
+        start = at
+        while start > pos and text[start - 1] in _EMAIL_LOCAL_CHARS:
+            start -= 1
+        if start < at:
+            m = _EMAIL_DOMAIN.match(text, at + 1)
+            if m:
+                spans.append((start, m.end()))
+                pos = m.end()
+                at = text.find("@", pos)
+                continue
+        at = text.find("@", at + 1)
+    return spans
+
+
+def mask_emails(text: str, repl: str = "[email]") -> tuple[str, int]:
+    """EMAIL_PATTERN.subn(repl, text) と同じ結果を線形時間で返す。"""
+    spans = _email_spans(text)
+    if not spans:
+        return text, 0
+    parts: list[str] = []
+    prev = 0
+    for s, e in spans:
+        parts.append(text[prev:s])
+        parts.append(repl)
+        prev = e
+    parts.append(text[prev:])
+    return "".join(parts), len(spans)
+
+
 # 日本の電話番号の代表的な書き方（ハイフン/スペース区切り / +81 / 10〜11 桁の連続）。
 # 前後が数字のときは当てない（ORD0000001 のような ID の一部に当てないため）。
 PHONE_PATTERN = re.compile(
@@ -45,9 +97,7 @@ _MAX_DEPTH = 8
 
 def mask_patterns(text: str) -> tuple[str, int]:
     """メール・電話番号をマスクし、(マスク後の文字列, 置き換えた件数) を返す。"""
-    n_email = 0
-    if "@" in text:  # '@' が無ければメールの正規表現は走らせない
-        text, n_email = EMAIL_PATTERN.subn("[email]", text)
+    text, n_email = mask_emails(text)
     text, n_phone = PHONE_PATTERN.subn("[phone]", text)
     return text, n_email + n_phone
 

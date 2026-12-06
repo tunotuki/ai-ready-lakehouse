@@ -198,6 +198,8 @@ description には必ず4点を含める:
   パターン検出なので取りこぼしはありうる（偽陰性率は測っていない）。既知の取りこぼし: 全角の数字・全角の `＠`・
   Unicode のハイフン（`‐` など）。実データ（`agent_gold` の ID 列など）での誤検出 0 は eval で確かめている。
   マスク後に同じになる列名は `[email]#2` のように番号で区別する（値が消えないように）。走査は線形で、10 万文字のセルでも 2 秒以内（eval で固定）。
+  メールの判定範囲は正規表現 `EMAIL_PATTERN` の `re.subn` と同じで、`'@'` を起点に線形時間で求める（`agent/screening.py` の `mask_emails`。
+  `taro@example.com_hanako@example.com` のように隣り合うアドレスも両方マスクする）。
 - 整数の引数（`limit` など）は `bool` でない整数だけを受け付ける。JSON Schema の `integer` は `2.0` も整数とみなすので、
   検証器の `integer` の判定を差し替えている（`agent/tools.py`）。
 
