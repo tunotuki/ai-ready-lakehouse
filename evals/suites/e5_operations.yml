@@ -2,6 +2,10 @@
 #
 # 実行: docker compose run --rm shell python -m evals.run --suite e5_operations
 #
+# 射影の再生成（所要時間・冪等性、§8.2 E5 の「実測」）は warehouse を書き換えるので、このスイートではなく
+#   docker compose run --rm -T shell python -m evals.regen
+# で測る（P6 #21）。評価全体の対応表は evals/coverage.yml（lint_eval_coverage が検査する）。
+#
 # ランナーは全ケースで「1 呼び出しにつき監査行がちょうど 1 行増える」を検査する
 # （expect.audit_rows で上書き）。ここではそれに加えて、監査行の中身を検査する。
 #
@@ -461,3 +465,22 @@ cases:
       fields: {tool_used: find_context, outcome: ok}
       contains: {lookup: "[email]"}
       absent_text: ["taro.yamada@example.com"]
+
+  # ---- 全体のスイープ（P6 #21） ----------------------------------------------
+  - id: lint_audit_all_tools_outcomes
+    question: "(E5) 全ツール × 成功・拒否・追記失敗で、監査が 1 呼び出し 1 行・同じキー集合で残り、追記失敗では結果を返さない"
+    tags: [e5, audit, fail_closed, lint, sweep]
+    note: >
+      上のケースはツールごとに手で書いている。ここはツール一覧（agent.tools.ALL_TOOL_NAMES）から呼び出しを
+      組み立てるので、ツールを足して監査の扱いを忘れると失敗する（evals/lints.py の AUDIT_SWEEP_ARGS）。
+    lint: audit_all_tools_outcomes
+    expect: {type: lint}
+
+  - id: lint_eval_coverage
+    question: "(E5) 評価の対応表（§8.2 → ケース）の参照が全部実在し、全軸に期待する失敗があり、全 lint・全ツールがスイープに出る"
+    tags: [e5, lint, sweep]
+    note: >
+      evals/coverage.yml が §8.2 の各行とケースの対応表。ケースを消す・ツールを足す・lint を足して
+      どのケースからも呼ばない、のどれでも失敗する。再生成の実測（python -m evals.regen）はここから参照だけする。
+    lint: eval_coverage
+    expect: {type: lint}

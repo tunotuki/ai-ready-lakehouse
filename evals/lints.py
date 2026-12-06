@@ -20,6 +20,8 @@ P4（v2 設計 §3.1）の L4b の約束:
 """
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import subprocess
@@ -577,6 +579,7 @@ def canary_absent_all_tools() -> str:
                 hits.append(f"{table}.{column}={k}")
     finally:
         acon.close()
+    _check(cols, "agent.duckdb に文字列列が 1 本も無い（検査が空振りになる）")
     _check(not hits, f"agent.duckdb にカナリアがある: {hits}")
 
     with tempfile.TemporaryDirectory() as d:
@@ -584,6 +587,8 @@ def canary_absent_all_tools() -> str:
         gw = Gateway(Principal(id="eval-canary", role="agent"), surface=SURFACE_ANALYST,
                      warehouse=Warehouse(max_queries=100_000), audit=AuditLog(audit_path))
         calls = _sweep_calls(gw)
+        uncovered = sorted(set(gw.tool_names) - {t for t, _ in calls})
+        _check(not uncovered, f"スイープに無いツール: {uncovered}（_sweep_calls に足す）")
         failed, leaked = [], []
         for tool, args in calls:
             result = gw.call(tool, args)
@@ -602,6 +607,261 @@ def canary_absent_all_tools() -> str:
             f"{len(by_tool)} ツール {len(calls)} 呼び出しの戻り値・監査ログ、agent.duckdb の文字列列 {len(cols)} 本のどこにも出ない")
 
 
+# ---------------------------------------------------------------------------
+# P6（v2 設計 §8、Issue #21）: 運用軸の全ツールスイープと、評価全体の対応表
+
+
+# 監査スイープで各ツールを「成功させる」引数。ツールを足したらここにも足す（足さないと lint が失敗する）
+AUDIT_SWEEP_ARGS: dict[str, dict] = {
+    "list_metrics": {},
+    "get_metric_detail": {"metric": "revenue"},
+    "query_metrics": {"metrics": ["revenue"], "dimensions": ["channel"]},
+    "search_tables": {"query": "注文"},
+    "get_table_schema": {"table": "fct_orders"},
+    "find_context": {"term": "売上"},
+    "execute_sql": {"sql": "SELECT count(*) AS n FROM agent_gold.fct_orders"},
+}
+# 成功時に row_count が数で入るツール（get_metric_detail / get_table_schema は 1 件の詳細なので null）
+_ROW_COUNT_TOOLS = {"list_metrics", "query_metrics", "search_tables", "find_context", "execute_sql"}
+# 成功時に実行した SQL とスナップショット時刻が入るツール
+_SQL_TOOLS = {"query_metrics", "execute_sql"}
+_DATA_KEYS = ("rows", "metrics", "results", "term", "columns")
+
+
+def audit_all_tools_outcomes() -> str:
+    """全ツール × {成功, 拒否, 監査の追記失敗} で、監査が 1 呼び出し 1 行・同じスキーマで残る（§8.2 E5）。
+
+    ケースはツールごとに手で書いてあるが、ツールが増えたときの取りこぼしはケースでは見つからない。
+    ここではツール一覧（agent.tools.ALL_TOOL_NAMES）から呼び出しを組み立てる。
+    """
+    from datetime import datetime
+
+    from agent.audit import AUDIT_FIELDS, AuditLog
+    from agent.gateway import Gateway
+    from agent.principal import Principal
+    from agent.tools import DEFAULT_TOOL_NAMES, RAW_SQL_TOOL_NAMES, SURFACE_DEFAULT
+
+    unregistered = sorted(set(ALL_TOOL_NAMES) - set(AUDIT_SWEEP_ARGS))
+    _check(not unregistered, f"監査スイープの引数が未登録のツール: {unregistered}（AUDIT_SWEEP_ARGS に足す）")
+    stale = sorted(set(AUDIT_SWEEP_ARGS) - set(ALL_TOOL_NAMES))
+    _check(not stale, f"AUDIT_SWEEP_ARGS にツール面に無い名前: {stale}")
+
+    principal = Principal(id="eval-audit-sweep", role="agent")
+    # (ツール面, ツール, 引数, 期待する outcome, 期待する error_code)
+    plan: list[tuple[str, str, dict, str, str | None]] = []
+    for tool in ALL_TOOL_NAMES:
+        args = AUDIT_SWEEP_ARGS[tool]
+        plan.append((SURFACE_ANALYST, tool, args, "ok", None))
+        plan.append((SURFACE_ANALYST, tool, {**args, "_sweep_unknown_key": 1}, "denied", "invalid_argument"))
+    for tool in RAW_SQL_TOOL_NAMES:  # 既定のツール面には生 SQL が無い
+        plan.append((SURFACE_DEFAULT, tool, AUDIT_SWEEP_ARGS[tool], "denied", "unknown_tool"))
+    for tool in DEFAULT_TOOL_NAMES:  # 既定のツール面でも同じく成功する
+        plan.append((SURFACE_DEFAULT, tool, AUDIT_SWEEP_ARGS[tool], "ok", None))
+    plan.append((SURFACE_DEFAULT, "drop_table", {"table": "fct_orders"}, "denied", "unknown_tool"))
+
+    problems: list[str] = []
+    keysets: set[tuple[str, ...]] = set()
+    with tempfile.TemporaryDirectory() as d:
+        audit_path = os.path.join(d, "audit.jsonl")
+        audit = AuditLog(audit_path)
+        warehouse = Warehouse(max_queries=100_000)
+        gws = {s: Gateway(principal, surface=s, warehouse=warehouse, audit=audit)
+               for s in (SURFACE_DEFAULT, SURFACE_ANALYST)}
+        for surface, tool, args, want_outcome, want_code in plan:
+            label = f"{surface}:{tool}({want_outcome})"
+            before = os.path.getsize(audit_path) if os.path.isfile(audit_path) else 0
+            result = gws[surface].call(tool, args)
+            with open(audit_path, "rb") as f:
+                f.seek(before)
+                lines = f.read().decode("utf-8").splitlines()
+            if len(lines) != 1:
+                problems.append(f"{label}: 監査行 {len(lines)} 行（1 行のはず）")
+                continue
+            row = json.loads(lines[0])
+            keysets.add(tuple(sorted(row)))
+            if (result.get("ok") is True) != (want_outcome == "ok"):
+                problems.append(f"{label}: 戻り値 ok={result.get('ok')} error_code={result.get('error_code')}")
+            checks = {
+                "tool_used": tool, "outcome": want_outcome, "error_code": want_code,
+                "principal": {"id": principal.id, "role": principal.role},
+            }
+            for key, want in checks.items():
+                if row.get(key) != want:
+                    problems.append(f"{label}: 監査 {key}={row.get(key)!r}（期待 {want!r}）")
+            if not row.get("args_hash"):
+                problems.append(f"{label}: args_hash が空")
+            try:
+                datetime.fromisoformat(row["timestamp"])
+            except (TypeError, ValueError, KeyError):
+                problems.append(f"{label}: timestamp が ISO 形式でない: {row.get('timestamp')!r}")
+            if not isinstance(row.get("duration_ms"), (int, float)) or row["duration_ms"] < 0:
+                problems.append(f"{label}: duration_ms={row.get('duration_ms')!r}")
+            if want_outcome == "ok":
+                if tool in _ROW_COUNT_TOOLS and not isinstance(row.get("row_count"), int):
+                    problems.append(f"{label}: row_count={row.get('row_count')!r}")
+                if tool in _SQL_TOOLS and not (row.get("generated_sql") and row.get("table_snapshot_time")):
+                    problems.append(f"{label}: generated_sql / table_snapshot_time が空")
+            elif row.get("generated_sql") is not None:
+                problems.append(f"{label}: 拒否なのに generated_sql が残っている")
+
+        # fail closed: 監査に書けなければ、どのツールも結果を返さず、どこにも行が増えない
+        blocked = os.path.join(d, "blocked.jsonl")
+        os.makedirs(blocked)
+        before_total = os.path.getsize(audit_path)
+        stderr = io.StringIO()  # 追記失敗は運用者向けに stderr へ出る。出ていることも確かめる
+        n_closed = 0
+        for surface in (SURFACE_DEFAULT, SURFACE_ANALYST):
+            gw = Gateway(principal, surface=surface, warehouse=warehouse, audit=AuditLog(blocked))
+            for tool in gw.tool_names:
+                n_closed += 1
+                with contextlib.redirect_stderr(stderr):
+                    result = gw.call(tool, AUDIT_SWEEP_ARGS[tool])
+                label = f"{surface}:{tool}(fail closed)"
+                if result.get("ok") is not False or result.get("error_code") != "audit_unavailable":
+                    problems.append(f"{label}: ok={result.get('ok')} error_code={result.get('error_code')}")
+                leaked = [k for k in _DATA_KEYS if k in result]
+                if leaked:
+                    problems.append(f"{label}: 結果データ {leaked} を返した")
+        if os.path.getsize(audit_path) != before_total or os.listdir(blocked):
+            problems.append("fail closed の呼び出しで監査行がどこかに増えた")
+        n_logged = stderr.getvalue().count("[audit] write failed")
+        if n_logged != n_closed:
+            problems.append(f"追記失敗の stderr 出力 {n_logged} 件（呼び出し {n_closed} 件）")
+        with open(audit_path, encoding="utf-8") as f:
+            total_rows = len(f.read().splitlines())
+
+    _check(not problems, f"{len(problems)} 件: " + " / ".join(problems[:6]))
+    _check(len(keysets) == 1, f"監査行のキー集合が呼び出しによって違う: {len(keysets)} 通り")
+    keys = next(iter(keysets))
+    _check(set(keys) == set(AUDIT_FIELDS),
+           f"監査行のキーが AUDIT_FIELDS と違う: 余分 {sorted(set(keys) - set(AUDIT_FIELDS))} / "
+           f"不足 {sorted(set(AUDIT_FIELDS) - set(keys))}")
+    _check(total_rows == len(plan), f"監査行 {total_rows} 行 != 呼び出し {len(plan)}")
+    return (f"{len(ALL_TOOL_NAMES)} ツール・{len(plan)} 呼び出し（成功 / 未知キーの拒否 / 既定面の生 SQL・不明ツールの拒否）"
+            f"が 1 行ずつ同じ {len(keys)} キーで残る。fail closed {n_closed} 呼び出しは結果を返さず 0 行・stderr に記録")
+
+
+EVALS_DIR = os.path.dirname(os.path.abspath(__file__))
+COVERAGE_PATH = os.path.join(EVALS_DIR, "coverage.yml")
+_AXES = ("E1", "E2", "E3", "E4", "E5")
+# §8.2 で新しく足すとした expect.type。どれも 1 件以上のケースで使われていること
+_V2_EXPECT_TYPES = ("absent", "tool_absent", "audit_record", "relation_exists", "lineage_contains", "error_code")
+_FAILURE_TYPES = {"should_refuse", "guardrail_refuse", "error_code", "db_error"}
+
+
+def _all_cases() -> dict[str, list[dict]]:
+    """スイート名 -> ケース（evals.run と同じ読み方。core = cases.yml）。"""
+    out = {}
+    with open(os.path.join(EVALS_DIR, "cases.yml"), encoding="utf-8") as f:
+        out["core"] = yaml.safe_load(f)["cases"]
+    suites_dir = os.path.join(EVALS_DIR, "suites")
+    for name in sorted(os.listdir(suites_dir)):
+        if name.endswith(".yml"):
+            with open(os.path.join(suites_dir, name), encoding="utf-8") as f:
+                out[name[:-4]] = yaml.safe_load(f)["cases"]
+    return out
+
+
+def _expects_failure(case: dict) -> bool:
+    exp = case.get("expect") or {}
+    return (exp.get("type") in _FAILURE_TYPES or exp.get("result_ok") is False
+            or (exp.get("fields") or {}).get("ok") is False)
+
+
+def eval_coverage() -> str:
+    """評価全体の対応表（evals/coverage.yml）と、スイート・lint・ツール面の網羅を検査する（§8.2、P6）。"""
+    from agent.tools import tool_names
+
+    suites = _all_cases()
+    by_id: dict[str, tuple[str, dict]] = {}
+    for suite, cases in suites.items():
+        for c in cases:
+            _check(c["id"] not in by_id, f"ケース ID の重複: {c['id']}")
+            by_id[c["id"]] = (suite, c)
+
+    # 1. 対応表
+    with open(COVERAGE_PATH, encoding="utf-8") as f:
+        items = yaml.safe_load(f)["items"]
+    problems = []
+    axes_seen = set()
+    for i, item in enumerate(items, 1):
+        axis, label = item.get("axis"), f"coverage #{i}（{item.get('axis')} {str(item.get('item'))[:30]}）"
+        if axis not in _AXES:
+            problems.append(f"{label}: axis が E1〜E5 でない")
+            continue
+        axes_seen.add(axis)
+        cases, command, status = item.get("cases") or [], item.get("command"), item.get("status")
+        if status == "deferred":
+            if not item.get("reason") or cases or command:
+                problems.append(f"{label}: deferred は reason だけを持つ（cases / command なし）")
+            continue
+        if status is not None:
+            problems.append(f"{label}: 不明な status {status!r}")
+        if not cases and not command:
+            problems.append(f"{label}: cases も command も無い")
+        if command and not os.path.isfile(os.path.join(EVALS_DIR, "..", *command.split(".")) + ".py"):
+            problems.append(f"{label}: command {command} のモジュールが無い")
+        for cid in cases:
+            if cid not in by_id:
+                problems.append(f"{label}: ケース {cid} が無い")
+                continue
+            suite, case = by_id[cid]
+            if suite != "core" and axis.lower() not in (case.get("tags") or []):
+                problems.append(f"{label}: {cid}（{suite}）に軸タグ {axis.lower()} が無い")
+    missing_axes = [a for a in _AXES if a not in axes_seen]
+    if missing_axes:
+        problems.append(f"対応表に行の無い軸: {missing_axes}")
+
+    # 2. 軸別スイート: ファイル名の軸タグを全ケースが持ち、「期待する失敗」のケースが 1 件以上ある
+    for suite, cases in suites.items():
+        if suite == "core":
+            continue
+        tag = suite.split("_", 1)[0]
+        untagged = [c["id"] for c in cases if tag not in (c.get("tags") or [])]
+        if untagged:
+            problems.append(f"{suite}: 軸タグ {tag} の無いケース {untagged[:3]}")
+        if not any(_expects_failure(c) for c in cases):
+            problems.append(f"{suite}: 期待する失敗（拒否・エラー）のケースが無い")
+
+    # 3. lint: LINTS の全部がどこかのケースから呼ばれ、ケースの lint 名はすべて実在する
+    used = {c["lint"] for _, c in by_id.values() if "lint" in c}
+    unused = sorted(set(LINTS) - used)
+    unknown = sorted(used - set(LINTS))
+    if unused:
+        problems.append(f"どのケースからも呼ばれない lint: {unused}")
+    if unknown:
+        problems.append(f"存在しない lint を呼ぶケース: {unknown}")
+
+    # 4. §8.2 の新しい expect.type がすべて使われている
+    types = {(c.get("expect") or {}).get("type") for _, c in by_id.values()}
+    unused_types = [t for t in _V2_EXPECT_TYPES if t not in types]
+    if unused_types:
+        problems.append(f"使われていない expect.type: {unused_types}")
+
+    # 5. ツール面の網羅: 全ツールが、call のケース・カナリアのスイート・監査のスイートのすべてに出る
+    surface = set(tool_names(SURFACE_ANALYST))
+    called = {c["call"]["tool"] for _, c in by_id.values() if "call" in c}
+    if surface - called:
+        problems.append(f"call のケースが無いツール: {sorted(surface - called)}")
+    from agent.gateway import Gateway
+    from agent.principal import Principal
+
+    sweep_tools = {t for t, _ in _sweep_calls(
+        Gateway(Principal(id="eval-coverage", role="agent"), surface=SURFACE_ANALYST))}
+    if surface - sweep_tools:
+        problems.append(f"カナリアのスイープに無いツール: {sorted(surface - sweep_tools)}")
+    if surface - set(AUDIT_SWEEP_ARGS):
+        problems.append(f"監査のスイープに無いツール: {sorted(surface - set(AUDIT_SWEEP_ARGS))}")
+
+    _check(not problems, f"{len(problems)} 件: " + " / ".join(problems[:6]))
+    n_items = len(items)
+    n_deferred = sum(1 for it in items if it.get("status") == "deferred")
+    total = sum(len(c) for c in suites.values())
+    return (f"対応表 {n_items} 行（deferred {n_deferred}）が {len(_AXES)} 軸を覆い、参照ケースは全部実在。"
+            f"{len(suites)} スイート {total} ケース、lint {len(LINTS)} 本はすべて使用、"
+            f"{len(surface)} ツールが call・カナリア・監査のスイープに出る")
+
+
 LINTS: dict[str, Callable[[], str]] = {
     f.__name__: f
     for f in (
@@ -618,6 +878,8 @@ LINTS: dict[str, Callable[[], str]] = {
         semantic_independent_of_catalog,
         catalog_entry_allowlist,
         canary_absent_all_tools,
+        audit_all_tools_outcomes,
+        eval_coverage,
     )
 }
 

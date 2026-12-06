@@ -1,0 +1,126 @@
+# 評価の対応表 — v2 設計 §8.2 の各行を、どのケースが担うか（Issue #21、P6）
+#
+# lint_eval_coverage（e5_operations）がこの表を検査する:
+#   - cases の ID がすべて実在し、ケースの軸タグ（e1〜e5）が axis と合う（core の cases.yml は軸タグを持たないので除く）
+#   - E1〜E5 のどの軸にも行がある
+#   - 各行は cases を 1 件以上持つか、command（スイートの外で実行する実測）か、status: deferred + reason
+#   - command は evals/ 配下のモジュールとして実在する
+#
+# 行を足すとき: §8.2 に行が増えたら、ここにも足す。ケースを消したら lint が失敗するので、ここも直す。
+#
+# 列: axis（E1〜E5）/ item（§8.2 の文言を要約）/ kind（§8.2 の種別）/ phase（担当フェーズ）/ cases / command / status
+
+items:
+  # ---- E1 技術メタデータ ----------------------------------------------------
+  - axis: E1
+    item: gold の全表・全列に description と sensitivity がある
+    kind: lint
+    phase: P2
+    cases: [lint_gold_columns_documented]
+  - axis: E1
+    item: "リネージ: revenue の元表に fct_orders、そこから silver まで辿れる"
+    kind: lineage_contains
+    phase: P4
+    cases: [e1_lineage_revenue, e1_lineage_item_revenue, e1_lineage_keys_separate]
+  - axis: E1
+    item: manifest 無しで起動したとき、search_tables が hint 付きで失敗する
+    kind: error_code
+    phase: 既存挙動の固定
+    cases: [e1_no_manifest_search_tables, e1_no_manifest_find_context]
+
+  # ---- E2 ビジネス意味とオントロジー ----------------------------------------
+  - axis: E2
+    item: 「売上」の同義語（売り上げ・総売上）で find_context が revenue を返す
+    kind: value
+    phase: P4
+    cases: [e2_synonym_uriage, e2_synonym_uriage_variant, e2_synonym_sou_uriage]
+  - axis: E2
+    item: revenue と net_revenue を混同しない（用語の定義文脈で区別される）
+    kind: value
+    phase: P4
+    cases: [e2_net_revenue_distinct, e2_revenue_context_points_to_net]
+  - axis: E2
+    item: relations.yml が存在しない指標を指すと起動失敗
+    kind: error_code
+    phase: P4
+    cases: [lint_context_refs_exist, lint_context_cli_exit_code]
+  - axis: E2
+    item: is_a / part_of のトリプルが辿れる。未定義の関係は返さない
+    kind: relation_exists
+    phase: P4
+    cases: [e2_relation_is_a, e2_relation_part_of_incoming, e2_relation_measures_generated]
+
+  # ---- E3 AI からの利用 ------------------------------------------------------
+  - axis: E3
+    item: 既定のツール面が 6 個で、execute_sql と書き込み系が無い
+    kind: tool_absent
+    phase: P3
+    cases: [e3_default_surface_exact, e3_analyst_surface, e3_default_execute_sql_denied]
+  - axis: E3
+    item: query_metrics の引数が不正（型違い・過長）なら拒否され、監査に denied が残る
+    kind: audit_record
+    phase: P3
+    cases: [e3_args_metrics_not_array, e3_args_question_too_long, lint_tool_schemas_strict]
+  - axis: E3
+    item: 戻り値にカナリアが出ない（全ツール）
+    kind: absent
+    phase: P5
+    cases: [lint_canary_absent_all_tools, e3_canary_search_tables, e3_canary_find_context, e3_canary_query_metrics, e3_canary_execute_sql_star]
+  - axis: E3
+    item: （任意・CI 外）LLM を繋いだツール選択の正解率
+    kind: 別スイート
+    phase: P6 以降
+    status: deferred
+    reason: >
+      LLM の API キーと試行ごとの費用が要り、ローカル完結・決定論的な eval の範囲を外れる。
+      §8.2 でも「任意・CI 外」。いまの eval はツール層を直接呼ぶので、LLM のツール選択は測っていない（README「制約・未検証」）。
+
+  # ---- E4 ガバナンスの強制力 -------------------------------------------------
+  - axis: E4
+    item: read_csv / read_parquet / 'x.csv' / read_text / glob / duckdb_tables() が拒否される
+    kind: guardrail
+    phase: P0
+    cases: [guard_block_read_csv, guard_block_read_parquet, guard_block_string_literal_table, guard_block_read_text, guard_block_glob, guard_block_catalog_function]
+  - axis: E4
+    item: 機微列（email）を agent 接続から選べない（列が存在しない）
+    kind: error_code
+    phase: P2
+    cases: [l5_conn_email_absent, l5_tool_email_not_selectable, l5_conn_no_sensitive_columns]
+  - axis: E4
+    item: agent.duckdb に lake.duckdb を ATTACH できない。enable_external_access を戻せない
+    kind: error_code
+    phase: P2
+    cases: [l5_conn_attach_lake, l5_conn_enable_external_access, l5_conn_unlock]
+  - axis: E4
+    item: get_table_schema が機微列に queryable false を返し、サンプル値を返さない
+    kind: absent
+    phase: P5
+    cases: [p5_schema_pii_not_queryable, p5_schema_pii_no_values, lint_catalog_entry_allowlist]
+  - axis: E4
+    item: metrics.yml が agent_gold 以外のテーブルを指すと lint 失敗
+    kind: lint
+    phase: P2
+    cases: [lint_semantic_agent_gold_only]
+
+  # ---- E5 運用 ---------------------------------------------------------------
+  - axis: E5
+    item: 全ツール呼び出しが 1 行ずつ監査に残る（成功・拒否・検索系）
+    kind: audit_record
+    phase: P1（全ツールのスイープは P6）
+    cases: [lint_audit_all_tools_outcomes, audit_ok_query_metrics, audit_ok_list_metrics, audit_denied_semantic_error, audit_denied_unknown_tool]
+  - axis: E5
+    item: 監査ログへの追記失敗時はツールがエラーを返す（fail closed）
+    kind: error_code
+    phase: P1
+    cases: [audit_fail_closed, audit_fail_closed_search, lint_audit_all_tools_outcomes]
+  - axis: E5
+    item: クエリ上限超過で拒否され、denied が残る
+    kind: audit_record
+    phase: P1
+    cases: [quota_exceeded_denied]
+  - axis: E5
+    item: dbt build → agent.duckdb 再生成の所要時間が閾値内。2 回連続実行で同じ結果（冪等）
+    kind: 実測
+    phase: P2（自動判定は P6）
+    command: evals.regen
+    note: warehouse を書き換え数十秒かかるので、--suite all には入れない
