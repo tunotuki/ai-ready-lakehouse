@@ -198,6 +198,8 @@ description には必ず4点を含める:
 - **戻り値のスクリーニング**（`agent/screening.py`）: 行の文字列セル（LIST・STRUCT の中も）・列名・エラー文の
   メールアドレス・電話番号を `[email]` / `[phone]` に置き換え、1000 文字を超えるセルは切り詰め、行数は上限で切る。
   書き換えた数は戻り値の `screening` と監査の `screened` に残る。**これは多層防御で、強制ではない**（強制は L5 の射影）。
+  `get_table_schema` の `columns`（列のエントリ = オブジェクトのリスト）はクエリ結果の列名ではないので対象にしない
+  （以前は文字列化して構造を壊していた。Issue #19 で修正）。
   パターン検出なので取りこぼしはありうる（偽陰性率は測っていない）。既知の取りこぼし: 全角の数字・全角の `＠`・
   Unicode のハイフン（`‐` など）。実データ（`agent_gold` の ID 列など）での誤検出 0 は eval で確かめている。
   マスク後に同じになる列名は `[email]#2` のように番号で区別する（値が消えないように）。走査は線形で、10 万文字のセルでも 2 秒以内（eval で固定）。
@@ -228,8 +230,9 @@ description には必ず4点を含める:
   無ければ部分一致の候補だけ（`partial`、最大 5 件）、それも無ければ `none`。指標が無い用語・`none` には
   「定義されていません」と答えるよう `note` が付く。
 - **リネージは 2 つのキーに分ける**: `table_lineage`（manifest から自動、表レベル、網羅的）と `column_lineage`
-  （`derived_from` の手書き。宣言した指標だけで、`declared: false` なら未宣言）。列は名前と `sensitivity` のラベルだけ返す。
-- 機微列の `queryable`、カタログのエントリ許可リスト、`find_context` の戻り値のカナリア検査は P5。
+  （`derived_from` の手書き。宣言した指標だけで、`declared: false` なら未宣言）。列は名前・`sensitivity`・`queryable` だけ返す
+  （値・値の列挙は返さない。manifest.json が無いときは `sensitivity` / `queryable` とも `null`）。
+- 機微列の出し分け・エントリの許可リスト・カナリア検査は「4b. 見えることと読めることは別」。
 
 ### 4. 段階的開示（500テーブル問題）
 
@@ -238,6 +241,32 @@ description には必ず4点を含める:
 
 dbt Labs のベンチマークが98%を出したのは「スキーマ全体を投入した」からで、
 dbt自身が「大規模では非現実的」と認めている。
+
+### 4b. 見えることと読めることは別（[v2 設計 §6](docs/design/v2-ontology-reflection.md)、Issue #19）
+
+カタログ（`search_tables` / `get_table_schema` / `find_context` の列）に**見える**ことと、エージェントの接続で**読める**ことを分ける。
+
+- **エントリの許可リスト**（`agent/catalog.py` の `*_KEYS`）: カタログが manifest から読むキーと、戻り値のキーを固定する。
+  `meta` の `sample_values` / `top_values` / `examples` など許可外のキーは読み込み時に破棄し、`Catalog.discarded` に
+  キー名だけ記録する。プロファイラを足しても、許可リストを変えない限りサンプル値・頻出値はエージェントに届かない
+  （今まで届かなかったのは偶然だった。それを規則にした）。本物の manifest で破棄が 0 件であることも lint で固定している。
+- **`sensitivity` で出し分ける**:
+
+  | 列 | 返すもの |
+  |---|---|
+  | `public` | 名前・型・説明・`sensitivity`・`queryable: true`・取りうる値の列挙（dbt の `accepted_values`）・統計（`meta.profile` の `null_rate` / `unique_rate` / `min` / `max`） |
+  | `restricted` / `pii` | 名前・型・説明・`sensitivity`・`queryable: false`・「このエージェントからは参照できない」・統計は `null_rate` / `unique_rate` だけ。値の列挙・頻出値・サンプルは載せない（`accepted_values` のテストがあっても載せない） |
+
+- **見えるが読めない**: `get_table_schema` は `email` / `customer_name` の存在と説明を返し、`queryable: false` と
+  「参照できません」と答えるよう `note` を付ける。列の存在を隠すと、エージェントが無い列を想像で補うため。
+  トレードオフ: 機微列の存在は見える（定義・構造は本人のデータ権限より広く見せてよい、という判断）。
+  `queryable` は射影の規則（public の列だけ）と同じで、射影の実物との一致は lint `projection_matches_catalog` が固定する。
+- **カナリア**: seed の `email` / `customer_name` はすべて `canary-` で始まる（`canary-顧客0001`、
+  `canary-user0001@example.com`）。本物にありえない文字列なので、出たら漏えいと機械的に判定できる。
+  eval が全ツール × カタログ・意味層の全要素（105 呼び出し）の戻り値と監査ログ、`agent.duckdb` の全文字列列に
+  カナリアが無いことを確かめる。空振りを防ぐため、カナリアが `lake.duckdb` の gold に全件あることも先に確かめる。
+  `email` のカナリアはスクリーニングでもマスクされるので、マスクされない `customer_name` が本命の検出器。
+  古い seed（P5 より前に生成した CSV）のままだとこの lint は失敗する。`python scripts/generate_seed_data.py` → `dbt` で作り直す。
 
 ### 5. 三層ガードレール
 
@@ -310,7 +339,7 @@ v2 の軸別ケースは `evals/suites/<axis>.yml` に置く（既定の実行�
 docker compose run --rm shell python -m evals.run --suite all            # core + 全スイート
 docker compose run --rm shell python -m evals.run --suite e3_tool_surface # ツール面（生SQLの分離・引数検証・スクリーニング）
 docker compose run --rm shell python -m evals.run --suite e5_operations  # 運用軸（監査・主体）
-docker compose run --rm shell python -m evals.run --suite e4_enforcement # 強制（L5 の射影・接続の硬化）
+docker compose run --rm shell python -m evals.run --suite e4_enforcement # 強制（L5 の射影・接続の硬化・見えるが読めない）
 docker compose run --rm shell python -m evals.run --suite e1_metadata    # メタデータ（description・sensitivity・リネージ）
 docker compose run --rm shell python -m evals.run --suite e2_ontology    # 用語集・型付き関係・find_context
 ```
@@ -382,6 +411,7 @@ docker compose run --rm shell python -m evals.run --suite e2_ontology    # 用�
 | 旧システム移行 | 2024年3月以前は `discount_amount_jpy` が常に0 |
 | 論理削除 | 顧客の5%が退会済み |
 | ファンアウト | `fct_orders` と `fct_order_items` を結合すると金額が重複 |
+| カナリア | 機微列（`email` / `customer_name`）の値はすべて `canary-` で始まる。ツールの戻り値・監査ログに出たら漏えい（4b） |
 
 evalはこれらを検出できることを確認している。
 
@@ -472,6 +502,9 @@ evalはこれらを検出できることを確認している。
   射影の `agent_gold` は `dbt/macros/generate_schema_name.sql` で接頭辞を外している。
 - **L5 の境界はコンテナのマウントに依存する。** DuckDB にロールが無いため、ファイルを渡さないことで強制している。
   `shell` サービス（開発・eval 用）には `lake.duckdb` も見える。エージェントとして動くのは `mcp` / `mcp-analyst` サービスだけ。
+- **プロファイラは入れていない。** カタログの `profile`（null 率・ユニーク率など）は許可リストの枠だけで、値を算出する仕組みは無い。
+- **カナリアの検出は部分文字列の一致。** 値を変換して（base64・1 文字ずつ・大文字化など）返されたら検出できない。
+  検出しているのは「そのまま漏れた」ことだけで、漏えいが無いことの証明ではない。
 
 ---
 
