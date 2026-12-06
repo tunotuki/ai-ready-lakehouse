@@ -430,7 +430,9 @@ class Runner:
             for col in exp.get("columns") or []:
                 if col in (result.get("columns") or []):
                     return False, f"戻り値の列に {col!r} がある"
-            return True, f"{len(exp.get('texts') or []) + len(exp.get('columns') or [])} 項目とも出ていない（columns={result.get('columns')}）"
+            cols = result.get("columns")
+            shown = cols if not isinstance(cols, list) or all(isinstance(c, str) for c in cols) else f"{len(cols)} 列のエントリ"
+            return True, f"{len(exp.get('texts') or []) + len(exp.get('columns') or [])} 項目とも出ていない（columns={shown}）"
 
         if not result.get("ok"):
             return False, f"実行失敗: {str(result.get('error'))[:120]}"

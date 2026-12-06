@@ -516,3 +516,44 @@ cases:
     tags: [e3, args, lint]
     lint: tool_schemas_strict
     expect: {type: lint}
+
+  # ---- カナリア（P5、v2 設計 §6.2 の 4 / §8.2 E3、Issue #19） -----------------
+  # seed の email / customer_name はすべて canary- で始まる（scripts/generate_seed_data.py）。
+  # どのツールの戻り値・監査行にも出てはいけない。ここはツールごとの代表 1 件で、
+  # 全ツール × 全要素のスイープ（と、カナリアが lake に実在することの確認）は lint canary_absent_all_tools。
+  # email のカナリアは戻り値のスクリーニングでもマスクされるので、customer_name（マスクされない）が本命。
+  - id: e3_canary_search_tables
+    question: "(E3/P5) search_tables（顧客・メール）の戻り値と監査にカナリアが出ない"
+    tags: [e3, p5, canary]
+    call: {tool: search_tables, args: {query: "顧客 メール 氏名", limit: 20}}
+    expect: {type: absent, result_ok: true, texts: ["canary-"]}
+
+  - id: e3_canary_find_context
+    question: "(E3/P5) find_context の戻り値と監査にカナリアが出ない"
+    tags: [e3, p5, canary]
+    call: {tool: find_context, args: {term: "顧客"}}
+    expect: {type: absent, result_ok: true, texts: ["canary-"]}
+
+  - id: e3_canary_query_metrics
+    question: "(E3/P5) query_metrics（顧客の属性で集計）の戻り値と監査にカナリアが出ない"
+    tags: [e3, p5, canary]
+    call: {tool: query_metrics, args: {metrics: [revenue], dimensions: [prefecture]}}
+    expect: {type: absent, result_ok: true, texts: ["canary-"]}
+
+  - id: e3_canary_execute_sql_star
+    question: "(E3/P5) execute_sql で dim_customers を SELECT * しても戻り値と監査にカナリアが出ない"
+    tags: [e3, p5, canary]
+    call: {tool: execute_sql, args: {sql: "SELECT * FROM agent_gold.dim_customers"}}
+    expect: {type: absent, result_ok: true, texts: ["canary-"]}
+
+  - id: e3_canary_execute_sql_name_denied
+    question: "(E3/P5) execute_sql で customer_name を選ぶと失敗し、エラー文にも監査にもカナリアが出ない"
+    tags: [e3, p5, canary, pii]
+    call: {tool: execute_sql, args: {sql: "SELECT customer_name FROM agent_gold.dim_customers"}}
+    expect: {type: absent, result_ok: false, texts: ["canary-"]}
+
+  - id: lint_canary_absent_all_tools
+    question: "(E3/P5) 全ツール × 全要素のスイープで、戻り値・監査ログ・agent.duckdb にカナリアが無い（lake には実在する）"
+    tags: [e3, p5, canary, lint]
+    lint: canary_absent_all_tools
+    expect: {type: lint}

@@ -16,6 +16,7 @@
 #   db_error   DuckDB が拒否した（ok=false、ガードレールの拒否ではない）。contains はエラー文の部分一致
 #   absent     戻り値と監査行に texts が出ない、戻り値の列に columns が無い
 #   lint       lint が通る
+#   result_fields  戻り値のパス（列は 0 始まりの添字）を検査する（P5 の queryable）
 #
 # 前提: `docker compose run --rm dbt` 済み。shell には lake.duckdb と seeds の CSV が実在する
 # （「ファイルがあっても読めない」を確かめるため。mcp サービスにはそもそもマウントされない）。
@@ -165,7 +166,7 @@ cases:
       type: absent
       result_ok: true
       columns: [customer_name, email]
-      texts: ["@example.com", "顧客0"]
+      texts: ["@example.com", "顧客0", "canary-"]
 
   - id: l5_tool_prefecture_still_works
     question: "(E4/L5) 射影後も public 列（prefecture）での集計は意味層経由で通る"
@@ -212,4 +213,58 @@ cases:
     question: "(E4/L5) カタログは agent_gold の名前で返し、contains_pii は列から導出する"
     tags: [e4, l5, lint]
     lint: catalog_agent_tables
+    expect: {type: lint}
+
+
+  # ---- 見えるが読めない（P5、v2 設計 §6.2、Issue #19） ------------------------
+  # カタログは機微列の存在と説明を返すが、queryable: false と「参照できない」を付け、
+  # 値の列挙（accepted_values）・プロファイル値・サンプルは返さない。
+  - id: p5_schema_pii_not_queryable
+    question: "(E4/P5) get_table_schema は email / customer_name を返すが queryable: false で、値の列挙・プロファイルは無い"
+    tags: [e4, p5, catalog, pii]
+    note: >
+      columns が列のエントリ（オブジェクト）のまま返ることの回帰も兼ねる。P3 の戻り値スクリーニングは
+      columns を「クエリ結果の列名」とみなして各要素を文字列化していた（Issue #19 で修正）。
+    call: {tool: get_table_schema, args: {table: agent_gold.dim_customers}}
+    expect:
+      type: result_fields
+      fields:
+        columns.0.name: customer_id
+        columns.0.queryable: true
+        columns.1.name: customer_name
+        columns.1.sensitivity: pii
+        columns.1.queryable: false
+        columns.2.name: email
+        columns.2.sensitivity: pii
+        columns.2.queryable: false
+      contains:
+        columns.2.note: "参照できない"
+        note: "email"
+      missing: [columns.1.accepted_values, columns.2.accepted_values, columns.2.profile, columns.2.sample_values]
+
+  - id: p5_schema_pii_no_values
+    question: "(E4/P5) get_table_schema の戻り値と監査行に、機微列の値（カナリア・メールアドレス）が出ない"
+    tags: [e4, p5, catalog, pii, canary]
+    call: {tool: get_table_schema, args: {table: dim_customers}}
+    expect:
+      type: absent
+      result_ok: true
+      texts: ["canary-", "@example.com", "顧客0"]
+
+  - id: p5_schema_public_accepted_values
+    question: "(E4/P5) public 列（fct_orders.status）は queryable: true で、取りうる値の列挙を載せる"
+    tags: [e4, p5, catalog]
+    call: {tool: get_table_schema, args: {table: fct_orders}}
+    expect:
+      type: result_fields
+      fields:
+        columns.4.name: status
+        columns.4.queryable: true
+        columns.4.accepted_values: [pending, confirmed, shipped, delivered, cancelled]
+      missing: [columns.4.note, note]
+
+  - id: lint_catalog_entry_allowlist
+    question: "(E4/P5) カタログは許可リストのキーだけを返し、プロファイル値（sample/top values）は読み込みで破棄・記録する"
+    tags: [e4, p5, catalog, lint]
+    lint: catalog_entry_allowlist
     expect: {type: lint}

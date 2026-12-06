@@ -7,6 +7,11 @@
   - テスト注文が混在する（is_test_order で除外）
   - 顧客テーブルに論理削除がある
 
+機微列（email / customer_name）の値は、すべてカナリア接頭辞 `canary-` で始める（v2 設計 §6.2 の 4）。
+本物にありえない既知の文字列なので、ツールの戻り値・監査ログに出たら漏えいと判定できる。
+接頭辞は agent/projection.py の CANARY_PREFIX と同じ（このスクリプトは単体で動かすので import しない。
+一致は eval の lint canary_absent_all_tools が lake.duckdb を見て確かめる）。
+
 これらは「LLMが素朴に SELECT SUM(...) すると間違える」ための仕掛け。
 eval で検出できることを確認する。
 """
@@ -16,6 +21,7 @@ import random
 from datetime import date, datetime, timedelta
 
 random.seed(42)
+CANARY_PREFIX = "canary-"
 OUT = os.path.join(os.path.dirname(__file__), "..", "dbt", "seeds")
 os.makedirs(OUT, exist_ok=True)
 
@@ -39,8 +45,9 @@ for i in range(1, 501):
             deleted = None
     customers.append({
         "customer_id": f"CUST{i:05d}",
-        "customer_name": f"顧客{i:04d}",
-        "email": f"user{i:04d}@example.com",
+        # 機微列はカナリア（モジュール docstring）。乱数を使わないので他の列の生成結果は変わらない
+        "customer_name": f"{CANARY_PREFIX}顧客{i:04d}",
+        "email": f"{CANARY_PREFIX}user{i:04d}@example.com",
         "prefecture": random.choice(PREFECTURES),
         "signup_date": signup.isoformat(),
         "deleted_at": deleted.isoformat() + "T00:00:00" if deleted else "",

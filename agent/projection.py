@@ -20,6 +20,12 @@ SENSITIVITY_LEVELS = ("public", "restricted", "pii")
 DEFAULT_SENSITIVITY = "restricted"
 
 
+# カナリア（v2 設計 §6.2 の 4）。seed の機微列（email / customer_name）の値はすべてこの接頭辞で
+# 始まる（scripts/generate_seed_data.py）。本物のデータにはありえない文字列なので、ツールの戻り値や
+# 監査ログに出たら「機微列の値が漏れた」と機械的に判定できる（eval の absent / lint で検査）。
+CANARY_PREFIX = "canary-"
+
+
 def column_sensitivity(meta: Mapping[str, Any] | None) -> str:
     """列の meta から sensitivity を返す。未指定・不明な値は restricted。"""
     value = (meta or {}).get("sensitivity")
