@@ -37,9 +37,11 @@ SQLを読めない利用者はこれを検出できない。これが「静か�
           (lake.duckdb)   ↓ dbt が public 列だけを射影
                     agent_gold      ← agent.duckdb。エージェントに渡るのはこのファイルだけ（L5）
                 ↓
-        意味層 (semantic/metrics.yml) ← 指標定義。Git管理、PRレビュー対象
-                ↓ 決定論的SQL生成
-        MCPサーバー (既定 5 ツール)   ← 引数検証・戻り値スクリーニング・監査（生SQLは分析者向け別エントリ）
+        意味層 (semantic/metrics.yml) ← 指標定義（L4a 正本）。Git管理、PRレビュー対象
+                ↑ 名前で参照（一方向）
+        文脈カタログ (catalog/*.yml)  ← 用語集・型付き関係（L4b）+ manifest の表レベルリネージ
+                ↓ 決定論的SQL生成 / find_context
+        MCPサーバー (既定 6 ツール)   ← 引数検証・戻り値スクリーニング・監査（生SQLは分析者向け別エントリ）
                 ↓
             LLMエージェント
 ```
@@ -166,7 +168,7 @@ description には必ず4点を含める:
 
 同義語は放置せず、`revenue`（経理定義）と `net_revenue`（IR定義）を別々に定義している。
 
-### 3. MCPツールは既定 5 個（40〜50個で品質劣化するため絞る）
+### 3. MCPツールは既定 6 個（40〜50個で品質劣化するため絞る）
 
 ツールの名前・説明・引数の JSON Schema は `agent/tools.py` が正本で、MCP の `list_tools` と
 ゲートウェイの引数検証が同じ定義を使う（[v2 設計 §5.1](docs/design/v2-ontology-reflection.md)、Issue #15）。
@@ -178,9 +180,10 @@ description には必ず4点を含める:
 | `query_metrics` | **★主経路**。決定論的SQL生成 | ○ | ○ |
 | `search_tables` | メタデータ検索（段階的開示 第1段） | ○ | ○ |
 | `get_table_schema` | 1テーブルの詳細（第2段） | ○ | ○ |
+| `find_context` | 用語 → 定義文脈・指標・型付き関係・リネージ（L4b） | ○ | ○ |
 | `execute_sql` | 生SQL。信頼度警告が自動付与される | **×** | ○（`ENABLE_RAW_SQL=1` が無いと起動しない） |
 
-`find_context`（用語 → 指標・元の表/列・関係）は P4 で既定のツール面に足して 6 個になる。
+`find_context` の詳細は次の「3b. 用語集・関係・リネージ」。
 
 - **生 SQL は既定のツール面に無い。** 逃げ道があると、意味層のカバー不足が「生 SQL で答えた」に紛れて見えなくなる。
   既定のツール面で `execute_sql` を呼ばれたら `unknown_tool` で拒否し、監査に `tool_used: execute_sql` で残す
@@ -202,6 +205,31 @@ description には必ず4点を含める:
   `taro@example.com_hanako@example.com` のように隣り合うアドレスも両方マスクする）。
 - 整数の引数（`limit` など）は `bool` でない整数だけを受け付ける。JSON Schema の `integer` は `2.0` も整数とみなすので、
   検証器の `integer` の判定を差し替えている（`agent/tools.py`）。
+
+### 3b. 用語集・関係・リネージ（L4b、[v2 設計 §3](docs/design/v2-ontology-reflection.md)、Issue #17）
+
+指標の正本（L4a、`semantic/metrics.yml`）と、文脈を取り込む側（L4b、`catalog/`）を分ける。依存は catalog → metrics の一方向で、
+`metrics.yml` と `agent/semantic.py` は catalog を参照しない（eval の lint で固定）。用語集に計算式は書かない（書くとずれる）。
+
+| ファイル | 持つもの |
+|---|---|
+| `catalog/glossary.yml` | 用語（`term:`）のラベル・同義語・文脈の文章・指す指標（`defines: ["metric:revenue"]`）・混同しやすい用語（`related`） |
+| `catalog/relations.yml` | トリプル。述語は `is_a` / `part_of`（用語→用語）、`derived_from`（指標/列→列）だけ。`measures`（用語→指標）は `defines` から生成し、手書きしない |
+| dbt `manifest.json` | 表レベルのリネージ（`depends_on`）。agent_gold → gold → silver → bronze → seed |
+
+- **起動時の実在検査**: 存在しない指標・用語・列、語彙外の述語、主語・目的語の種類違い、`is_a` / `part_of` の循環、
+  2 つの用語にまたがる同義語、`definition` の計算式、`derived_from` と `expr` の食い違い（指標の `derived_from` を書くなら
+  `expr` の参照列と完全一致。`filters` の列は含めない）は、読み込みで失敗してサーバーが起動しない。
+  `docker compose run --rm shell python -m agent.context` で同じ検査を単体で走らせられる（0 = OK / 2 = 失敗）。
+  列の実在など manifest に依存する検査は manifest.json があるときだけ走る。無いときは飛ばして起動し、
+  `search_tables` は hint 付きで失敗、`find_context` はリネージ以外を返す。
+- **`find_context(term)`**: 用語・同義語・指標名を正規化（NFKC・小文字化・空白除去）して完全一致で引く。
+  一致すれば定義文脈・指標（`metrics.yml` の説明・フィルタ）・関係・リネージを 1 回で返す（`match=exact`）。
+  無ければ部分一致の候補だけ（`partial`、最大 5 件）、それも無ければ `none`。指標が無い用語・`none` には
+  「定義されていません」と答えるよう `note` が付く。
+- **リネージは 2 つのキーに分ける**: `table_lineage`（manifest から自動、表レベル、網羅的）と `column_lineage`
+  （`derived_from` の手書き。宣言した指標だけで、`declared: false` なら未宣言）。列は名前と `sensitivity` のラベルだけ返す。
+- 機微列の `queryable`、カタログのエントリ許可リスト、`find_context` の戻り値のカナリア検査は P5。
 
 ### 4. 段階的開示（500テーブル問題）
 
@@ -283,7 +311,8 @@ docker compose run --rm shell python -m evals.run --suite all            # core 
 docker compose run --rm shell python -m evals.run --suite e3_tool_surface # ツール面（生SQLの分離・引数検証・スクリーニング）
 docker compose run --rm shell python -m evals.run --suite e5_operations  # 運用軸（監査・主体）
 docker compose run --rm shell python -m evals.run --suite e4_enforcement # 強制（L5 の射影・接続の硬化）
-docker compose run --rm shell python -m evals.run --suite e1_metadata    # メタデータ（description・sensitivity）
+docker compose run --rm shell python -m evals.run --suite e1_metadata    # メタデータ（description・sensitivity・リネージ）
+docker compose run --rm shell python -m evals.run --suite e2_ontology    # 用語集・型付き関係・find_context
 ```
 
 ランナーは全ケースで「1 呼び出しにつき監査行がちょうど 1 行増える」も検査する。
@@ -376,9 +405,12 @@ evalはこれらを検出できることを確認している。
 ├── warehouse/           lake.duckdb（全層）、agent/agent.duckdb（射影）。生成物
 ├── audit/               audit.jsonl（監査ログ）。生成物
 ├── semantic/
-│   └── metrics.yml      ★指標定義（Git管理・PRレビュー対象）
+│   └── metrics.yml      ★指標定義（L4a 正本。Git管理・PRレビュー対象）
+├── catalog/
+│   ├── glossary.yml     用語集（L4b。ラベル・同義語・文脈・指す指標）
+│   └── relations.yml    型付き関係のトリプル（is_a / part_of / derived_from）
 ├── agent/
-│   ├── server.py        MCPサーバー（既定のツール面、5ツール）
+│   ├── server.py        MCPサーバー（既定のツール面、6ツール）
 │   ├── server_analyst.py 分析者向けMCPサーバー（+ execute_sql、ENABLE_RAW_SQL=1 必須）
 │   ├── tools.py         ツール定義の正本（名前・説明・引数の JSON Schema）と引数検証
 │   ├── gateway.py       ツール呼び出しの入口。引数検証・拒否判定・スクリーニング・監査（1 呼び出し 1 行）
@@ -387,12 +419,13 @@ evalはこれらを検出できることを確認している。
 │   ├── audit.py         監査ログの書き込み・マスク
 │   ├── semantic.py      決定論的SQL生成エンジン
 │   ├── guardrails.py    AST検査（層3）
-│   ├── catalog.py       段階的開示
+│   ├── catalog.py       段階的開示、manifest の表レベルリネージ
+│   ├── context.py       文脈カタログ（L4b）のローダーと実在検査、find_context
 │   ├── projection.py    L5 の定数（agent_gold、sensitivity の語彙）
 │   └── warehouse.py     接続（射影 + 硬化）・実行時制限
 └── evals/
     ├── cases.yml        44問（core）
-    ├── suites/          v2 の軸別ケース（e1_metadata / e3_tool_surface / e4_enforcement / e5_operations）
+    ├── suites/          v2 の軸別ケース（e1_metadata / e2_ontology / e3_tool_surface / e4_enforcement / e5_operations）
     ├── lints.py         lint ケースの検査
     └── run.py           CI で回せるランナー
 ```
