@@ -19,8 +19,11 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import re
 from typing import Any, Iterable
+
+# マスクのパターン（メール・電話番号）は戻り値のスクリーニングと共有する。
+# 取りこぼしはありうる（多層防御の一枚であって強制ではない）。
+from agent.screening import mask_patterns
 
 AUDIT_LOG_PATH = os.environ.get("AUDIT_LOG_PATH", "/workspace/audit/audit.jsonl")
 
@@ -47,23 +50,13 @@ AUDIT_FIELDS = (
     "semantic_explain",
     "row_count",
     "truncated",
-    "screened",         # 戻り値のマスク件数（P3 で実装。それまで 0）
+    "screened",         # 戻り値のスクリーニングで書き換えた値の数（agent/screening.py）
     "duration_ms",
     "warehouse_path",
     "table_snapshot_time",
 )
 
 OUTCOMES = ("ok", "denied", "error")
-
-_EMAIL = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
-# 日本の電話番号の代表的な書き方（ハイフン/スペース区切り / +81 / 10〜11 桁の連続）。
-# 取りこぼしはありうる（多層防御の一枚であって強制ではない）。
-_PHONE = re.compile(
-    r"(?<!\d)(?:\+81[- ]?\d{1,4}[- ]?\d{1,4}[- ]?\d{3,4}"
-    r"|0\d{1,4}[- ]\d{1,4}[- ]\d{3,4}"
-    r"|0\d{9,10})(?!\d)"
-)
-
 
 class AuditWriteError(Exception):
     """監査ログに追記できなかった。"""
@@ -74,8 +67,7 @@ def mask_text(value: Any, max_chars: int = MAX_FREE_TEXT_CHARS) -> str | None:
     if value is None:
         return None
     text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, default=str)
-    text = _EMAIL.sub("[email]", text)
-    text = _PHONE.sub("[phone]", text)
+    text, _ = mask_patterns(text)
     if len(text) > max_chars:
         text = text[:max_chars] + f"…(truncated {len(text) - max_chars} chars)"
     return text

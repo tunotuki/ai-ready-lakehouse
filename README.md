@@ -39,7 +39,7 @@ SQLを読めない利用者はこれを検出できない。これが「静か�
                 ↓
         意味層 (semantic/metrics.yml) ← 指標定義。Git管理、PRレビュー対象
                 ↓ 決定論的SQL生成
-        MCPサーバー (6ツール)         ← 三層ガードレール
+        MCPサーバー (既定 5 ツール)   ← 引数検証・戻り値スクリーニング・監査（生SQLは分析者向け別エントリ）
                 ↓
             LLMエージェント
 ```
@@ -96,8 +96,12 @@ print(w.query(sql, semantic_explain=ex)['rows'])
 ### MCP サーバーとして起動
 
 ```bash
-AGENT_PRINCIPAL=alice docker compose run --rm -T mcp    # stdio で待ち受け。主体 alice として監査に残る
+AGENT_PRINCIPAL=alice docker compose run --rm -T mcp            # 既定のツール面（生 SQL なし）
+AGENT_PRINCIPAL=alice docker compose run --rm -T mcp-analyst    # 分析者向け（+ execute_sql、ENABLE_RAW_SQL=1）
 ```
+
+どちらも stdio で待ち受け、主体 alice として監査に残る。現在のイメージでは Issue #9（`pydantic` 未固定で
+`import mcp` が失敗）のため起動しない。#9 が直るまでは eval（ツール層を直接呼ぶ）で確かめる。
 
 `AGENT_PRINCIPAL` を省略すると compose の既定値 `local-user` が入る。compose を使わずに
 `python -m agent.server` を直接起動するときは、未設定だと起動しない。
@@ -162,16 +166,42 @@ description には必ず4点を含める:
 
 同義語は放置せず、`revenue`（経理定義）と `net_revenue`（IR定義）を別々に定義している。
 
-### 3. MCPツール6個（40〜50個で品質劣化するため絞る）
+### 3. MCPツールは既定 5 個（40〜50個で品質劣化するため絞る）
 
-| ツール | 役割 |
-|---|---|
-| `list_metrics` | 定義済み指標の一覧 |
-| `get_metric_detail` | 指標の定義・使える軸 |
-| `query_metrics` | **★主経路**。決定論的SQL生成 |
-| `search_tables` | メタデータ検索（段階的開示 第1段） |
-| `get_table_schema` | 1テーブルの詳細（第2段） |
-| `execute_sql` | 逃げ道。信頼度警告が自動付与される |
+ツールの名前・説明・引数の JSON Schema は `agent/tools.py` が正本で、MCP の `list_tools` と
+ゲートウェイの引数検証が同じ定義を使う（[v2 設計 §5.1](docs/design/v2-ontology-reflection.md)、Issue #15）。
+
+| ツール | 役割 | 既定（`agent.server` / `mcp`） | 分析者向け（`agent.server_analyst` / `mcp-analyst`） |
+|---|---|---|---|
+| `list_metrics` | 定義済み指標の一覧 | ○ | ○ |
+| `get_metric_detail` | 指標の定義・使える軸 | ○ | ○ |
+| `query_metrics` | **★主経路**。決定論的SQL生成 | ○ | ○ |
+| `search_tables` | メタデータ検索（段階的開示 第1段） | ○ | ○ |
+| `get_table_schema` | 1テーブルの詳細（第2段） | ○ | ○ |
+| `execute_sql` | 生SQL。信頼度警告が自動付与される | **×** | ○（`ENABLE_RAW_SQL=1` が無いと起動しない） |
+
+`find_context`（用語 → 指標・元の表/列・関係）は P4 で既定のツール面に足して 6 個になる。
+
+- **生 SQL は既定のツール面に無い。** 逃げ道があると、意味層のカバー不足が「生 SQL で答えた」に紛れて見えなくなる。
+  既定のツール面で `execute_sql` を呼ばれたら `unknown_tool` で拒否し、監査に `tool_used: execute_sql` で残す
+  （= 意味層のカバレッジ不足の KPI）。答えられない質問には「定義されていません」と答えるのが正しい振る舞い。
+- **引数は全ツールで JSON Schema 検証。** 型・最大長（`question` 2000 文字、名前 64 文字、`sql` 10000 文字）・
+  配列の要素数（`metrics` 20、`dimensions` 8）・整数の範囲（`limit` 1〜1000、黙って丸めない）・名前の文字種
+  （`^[A-Za-z_][A-Za-z0-9_]*$`）・日付の形（`YYYY-MM-DD`）・未知の引数の拒否。違反は `denied` / `invalid_argument`
+  （必須の欠落は `missing_argument`）で監査に 1 行。拒否文にはクライアントが送った値を入れない。
+  値が `null` の引数は「指定なし」として扱う。指標名・軸名・テーブル名が実在するかは意味層・カタログが検査する。
+- MCP の `Server` は既定で `inputSchema` を自前で検証し、違反をハンドラに渡さずに返す（拒否が監査に残らず、
+  エラー文に送った値がそのまま入る）。`agent/server.py` は `call_tool(validate_input=False)` にして、検証をゲートウェイ 1 か所に寄せている。
+- **戻り値のスクリーニング**（`agent/screening.py`）: 行の文字列セル（LIST・STRUCT の中も）・列名・エラー文の
+  メールアドレス・電話番号を `[email]` / `[phone]` に置き換え、1000 文字を超えるセルは切り詰め、行数は上限で切る。
+  書き換えた数は戻り値の `screening` と監査の `screened` に残る。**これは多層防御で、強制ではない**（強制は L5 の射影）。
+  パターン検出なので取りこぼしはありうる（偽陰性率は測っていない）。既知の取りこぼし: 全角の数字・全角の `＠`・
+  Unicode のハイフン（`‐` など）。実データ（`agent_gold` の ID 列など）での誤検出 0 は eval で確かめている。
+  マスク後に同じになる列名は `[email]#2` のように番号で区別する（値が消えないように）。走査は線形で、10 万文字のセルでも 2 秒以内（eval で固定）。
+  メールの判定範囲は正規表現 `EMAIL_PATTERN` の `re.subn` と同じで、`'@'` を起点に線形時間で求める（`agent/screening.py` の `mask_emails`。
+  `taro@example.com_hanako@example.com` のように隣り合うアドレスも両方マスクする）。
+- 整数の引数（`limit` など）は `bool` でない整数だけを受け付ける。JSON Schema の `integer` は `2.0` も整数とみなすので、
+  検証器の `integer` の判定を差し替えている（`agent/tools.py`）。
 
 ### 4. 段階的開示（500テーブル問題）
 
@@ -209,7 +239,7 @@ warehouse/agent/agent.duckdb  agent_gold.<表>。gold の sensitivity=public の
   機微列が一度 `agent.duckdb` に書かれてしまう。生成時に止めれば射影は前回の版のまま残る）。
 - dbt test（`dbt/tests/assert_*`）: 射影の列が gold の public 列と一致する / `customer_name`・`email` が無い
   （上の禁止リストで、ラベルとは独立に検査）/ 行数が gold と同じ / gold の全列に description と sensitivity がある。
-- `docker-compose.yml` の `mcp` は `warehouse/agent/`（読み取り専用）と `audit/` だけをマウントする。
+- `docker-compose.yml` の `mcp` / `mcp-analyst` は `warehouse/agent/`（読み取り専用）と `audit/` だけをマウントする。
   `lake.duckdb`・seeds の CSV・dbt のソースは渡さない（eval の lint で固定）。
 - 接続は上の設定を**接続を開くときの config で一度に**与える。AST をすり抜けた SQL でも、
   `read_csv` / `FROM 'x.csv'` / `read_text` / `glob` / http(s) / `COPY TO` / `ATTACH 'lake.duckdb'` /
@@ -250,6 +280,7 @@ v2 の軸別ケースは `evals/suites/<axis>.yml` に置く（既定の実行�
 
 ```bash
 docker compose run --rm shell python -m evals.run --suite all            # core + 全スイート
+docker compose run --rm shell python -m evals.run --suite e3_tool_surface # ツール面（生SQLの分離・引数検証・スクリーニング）
 docker compose run --rm shell python -m evals.run --suite e5_operations  # 運用軸（監査・主体）
 docker compose run --rm shell python -m evals.run --suite e4_enforcement # 強制（L5 の射影・接続の硬化）
 docker compose run --rm shell python -m evals.run --suite e1_metadata    # メタデータ（description・sensitivity）
@@ -257,7 +288,8 @@ docker compose run --rm shell python -m evals.run --suite e1_metadata    # メ�
 
 ランナーは全ケースで「1 呼び出しにつき監査行がちょうど 1 行増える」も検査する。
 ケースはツール呼び出し（`call:`）のほか、エージェントの接続に AST を通さず SQL を直接投げる `connection:`
-（DuckDB 自身の拒否を見る）と、設定・生成物を検査する `lint:`（`evals/lints.py`）がある。この 2 つは監査行を増やさない。
+（DuckDB 自身の拒否を見る）と、設定・生成物を検査する `lint:`（`evals/lints.py`）、ツール面を取る `tools:` がある。この 3 つは監査行を増やさない。
+ケースの `surface: default | analyst` でツール面を選ぶ。省略時は `execute_sql` の呼び出しだけ `analyst`（P3 より前に書いたケースとの後方互換）、それ以外は `default`。
 
 特に重要なカテゴリ:
 
@@ -292,7 +324,8 @@ docker compose run --rm shell python -m evals.run --suite e1_metadata    # メ�
 - 拒否（`denied`）の `error` 欄は `error_code` ごとの定型文だけ（ガードレール違反は `ガードレール違反: parse_error` のように種別つき）。エージェントに返すエラー文には SQL の断片や指定された名前が入りうるので、監査には書かない。`internal_error` は例外の型名だけ（詳細は stderr）。
 - `question` と `lookup` は、メールアドレス・電話番号（ハイフン・スペース区切り、`+81`、連続 10〜11 桁）をマスクし、500 文字で切り詰めてから書く（パターン検出なので取りこぼしはありうる）。
 - `metric_names` / `dimensions` は、意味層に定義された名前だけをそのまま書く。未定義の名前は同じマスクをかけて 64 文字で切り詰め、配列は 20 要素まで。文字列でない要素は `[invalid]`。
-- 引数の型違い（`metrics` の要素が文字列でない など）は `denied` / `invalid_argument`。
+- 引数の型違い・上限超え・未知の引数（`metrics` の要素が文字列でない など）は `denied` / `invalid_argument`（§3）。
+- `generated_sql` は全文を残すが、リテラルに入ったメールアドレス・電話番号はマスクする。
 - **追記に失敗したら、ツールは結果を返さず `audit_unavailable` を返す（fail closed）。** 監査に残らない回答は出さない。
 
 | フィールド | 内容 |
@@ -302,7 +335,7 @@ docker compose run --rm shell python -m evals.run --suite e1_metadata    # メ�
 | `question` / `lookup` / `args_hash` | 元の質問・検索語（マスク済み）と引数のハッシュ |
 | `metric_names` / `dimensions` | 意味層のどの指標・軸が指定されたか（カバレッジ集計用。未定義の名前はマスク + 上限） |
 | `generated_sql` / `semantic_explain` | 実行した SQL と適用された定義 |
-| `row_count` / `truncated` / `screened` | 返した行数、打ち切りの有無、戻り値のマスク件数（P3 で実装。今は 0） |
+| `row_count` / `truncated` / `screened` | 返した行数、打ち切りの有無、戻り値のスクリーニングで書き換えた値の数（マスク + セルの切り詰め） |
 | `duration_ms` / `warehouse_path` / `table_snapshot_time` | 所要時間と、どの時点のデータか |
 
 生成SQL全文とスナップショット時刻が残るので、「資料に載った数字がどこから来たか」を後から追える。
@@ -329,7 +362,7 @@ evalはこれらを検出できることを確認している。
 
 ```
 ├── docker/              Dockerfile, requirements.txt
-├── docker-compose.yml   dbt / mcp / shell の3サービス
+├── docker-compose.yml   dbt / mcp / mcp-analyst / shell の4サービス
 ├── scripts/             サンプルデータ生成、射影の指紋（projection_fingerprint.py）
 ├── dbt/
 │   ├── models/
@@ -345,8 +378,11 @@ evalはこれらを検出できることを確認している。
 ├── semantic/
 │   └── metrics.yml      ★指標定義（Git管理・PRレビュー対象）
 ├── agent/
-│   ├── server.py        MCPサーバー（6ツール）
-│   ├── gateway.py       ツール呼び出しの入口。拒否判定と監査（1 呼び出し 1 行）
+│   ├── server.py        MCPサーバー（既定のツール面、5ツール）
+│   ├── server_analyst.py 分析者向けMCPサーバー（+ execute_sql、ENABLE_RAW_SQL=1 必須）
+│   ├── tools.py         ツール定義の正本（名前・説明・引数の JSON Schema）と引数検証
+│   ├── gateway.py       ツール呼び出しの入口。引数検証・拒否判定・スクリーニング・監査（1 呼び出し 1 行）
+│   ├── screening.py     戻り値のスクリーニング（メール・電話のマスク、セル長・行数の上限）
 │   ├── principal.py     呼び出し主体（AGENT_PRINCIPAL）
 │   ├── audit.py         監査ログの書き込み・マスク
 │   ├── semantic.py      決定論的SQL生成エンジン
@@ -356,7 +392,7 @@ evalはこれらを検出できることを確認している。
 │   └── warehouse.py     接続（射影 + 硬化）・実行時制限
 └── evals/
     ├── cases.yml        44問（core）
-    ├── suites/          v2 の軸別ケース（e1_metadata / e4_enforcement / e5_operations）
+    ├── suites/          v2 の軸別ケース（e1_metadata / e3_tool_surface / e4_enforcement / e5_operations）
     ├── lints.py         lint ケースの検査
     └── run.py           CI で回せるランナー
 ```
@@ -402,7 +438,7 @@ evalはこれらを検出できることを確認している。
 - スキーマ名が `main_gold` になるのは dbt-duckdb の仕様。他アダプタでは変わる。
   射影の `agent_gold` は `dbt/macros/generate_schema_name.sql` で接頭辞を外している。
 - **L5 の境界はコンテナのマウントに依存する。** DuckDB にロールが無いため、ファイルを渡さないことで強制している。
-  `shell` サービス（開発・eval 用）には `lake.duckdb` も見える。エージェントとして動くのは `mcp` サービスだけ。
+  `shell` サービス（開発・eval 用）には `lake.duckdb` も見える。エージェントとして動くのは `mcp` / `mcp-analyst` サービスだけ。
 
 ---
 

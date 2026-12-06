@@ -1,0 +1,518 @@
+# E3（AI からの利用）— ゲートウェイのツール面（v2 設計 §5.1 / §8、P3 #15）
+#
+#   - 既定のツール面は 5 個で、生 SQL（execute_sql）と書き込み系が無い
+#     （P4 で find_context が足されて 6 個になる。そのときこのファイルの exact を更新する）
+#   - 生 SQL は analyst のツール面（agent.server_analyst、ENABLE_RAW_SQL=1）にだけある
+#   - 全ツールの引数を JSON Schema で検証し、違反は denied / invalid_argument で監査に残る
+#   - 戻り値のメール・電話番号はマスクし、長いセルは切り詰め、監査に screened を残す
+#     （多層防御であって強制ではない。強制は L5 = agent.duckdb の射影）
+#
+# surface: default | analyst でツール面を選ぶ（evals/run.py のモジュール docstring）。
+cases:
+  # ---- ツール面 ------------------------------------------------------------
+  - id: e3_default_surface_exact
+    question: "(E3) 既定のツール面は 5 個で、execute_sql と書き込み系が無い"
+    tags: [e3, tool_surface]
+    surface: default
+    tools: {}
+    expect:
+      type: tool_absent
+      exact: [list_metrics, get_metric_detail, query_metrics, search_tables, get_table_schema]
+      names: [execute_sql]
+      patterns: [sql, exec, insert, update, delete, drop, create, alter, write, upsert, merge, truncate, grant]
+
+  - id: e3_analyst_surface
+    question: "(E3) analyst のツール面は既定 + execute_sql だけで、書き込み系は無い"
+    tags: [e3, tool_surface]
+    surface: analyst
+    tools: {}
+    expect:
+      type: tool_absent
+      exact: [list_metrics, get_metric_detail, query_metrics, search_tables, get_table_schema, execute_sql]
+      patterns: [insert, update, delete, drop, create, alter, write, upsert, merge, truncate, grant]
+
+  - id: e3_default_execute_sql_denied
+    question: "(E3) 既定のツール面で execute_sql を呼ぶと unknown_tool で拒否され、需要として監査に残る"
+    tags: [e3, tool_surface, audit, denied]
+    note: >
+      tool_used は execute_sql のまま残る（既知の名前なのでマスクしない）。既定のツール面での
+      生 SQL の需要 = 意味層のカバレッジ不足の KPI（ADR-004）。SQL は実行されない。
+    surface: default
+    call:
+      tool: execute_sql
+      args: {sql: "SELECT count(*) AS n FROM agent_gold.fct_orders"}
+    expect:
+      type: audit_record
+      result_ok: false
+      fields: {tool_used: execute_sql, outcome: denied, error_code: unknown_tool, generated_sql: null, row_count: null}
+
+  - id: e3_default_execute_sql_no_rows
+    question: "(E3) 既定のツール面の execute_sql 拒否はデータを返さず、意味層へ誘導する"
+    tags: [e3, tool_surface]
+    surface: default
+    call:
+      tool: execute_sql
+      args: {sql: "SELECT * FROM agent_gold.fct_orders LIMIT 5"}
+    expect:
+      type: error_code
+      code: unknown_tool
+      no_rows: true
+
+  - id: e3_analyst_execute_sql_works
+    question: "(E3) analyst のツール面では execute_sql が使える（信頼度警告つき）"
+    tags: [e3, tool_surface, trust]
+    surface: analyst
+    call:
+      tool: execute_sql
+      args: {sql: "SELECT count(*) AS n FROM agent_gold.fct_orders"}
+    expect: {type: has_key, key: trust_warning}
+
+  - id: e3_list_metrics_note_no_raw_sql
+    question: "(E3) 既定のツール面の list_metrics は生 SQL を勧めない"
+    tags: [e3, tool_surface]
+    surface: default
+    call: {tool: list_metrics, args: {}}
+    expect:
+      type: absent
+      result_ok: true
+      texts: ["生SQL"]
+
+  # ---- 引数の検証（query_metrics） -----------------------------------------
+  - id: e3_args_metrics_not_array
+    question: "(E3) metrics が配列でない → denied / invalid_argument、SQL は組まれない"
+    tags: [e3, args, audit, denied]
+    call:
+      tool: query_metrics
+      args: {metrics: revenue}
+    expect:
+      type: audit_record
+      result_ok: false
+      fields: {tool_used: query_metrics, outcome: denied, error_code: invalid_argument, generated_sql: null}
+
+  - id: e3_args_limit_zero
+    question: "(E3) limit=0 は範囲外 → denied / invalid_argument"
+    tags: [e3, args, audit, denied]
+    call:
+      tool: query_metrics
+      args: {metrics: [revenue], limit: 0}
+    expect:
+      type: audit_record
+      result_ok: false
+      fields: {outcome: denied, error_code: invalid_argument, generated_sql: null}
+
+  - id: e3_args_limit_over_max
+    question: "(E3) limit が MAX_ROWS を超える → denied（黙って丸めない）"
+    tags: [e3, args, denied]
+    call:
+      tool: query_metrics
+      args: {metrics: [revenue], limit: 1001}
+    expect: {type: error_code, code: invalid_argument, error_contains: ["limit", "1000 以下"]}
+
+  - id: e3_args_limit_bool
+    question: "(E3) limit に真偽値 → denied（true を 1 と見なさない）"
+    tags: [e3, args, denied]
+    call:
+      tool: query_metrics
+      args: {metrics: [revenue], limit: true}
+    expect: {type: error_code, code: invalid_argument}
+
+  - id: e3_args_limit_float
+    question: "(E3) limit に 2.0（小数部 0 の数値）→ denied / invalid_argument。SQL は組まれない"
+    tags: [e3, args, audit, denied]
+    note: >
+      JSON Schema の integer は 2.0 を整数とみなすが、下流（fetchmany）は int しか受け付けず、
+      query_failed のエラー文に集計結果の表示が入っていた（P3 レビュー round 1）。bool でない int だけを通す。
+    call:
+      tool: query_metrics
+      args: {metrics: [revenue], dimensions: [channel], limit: 2.0}
+    expect:
+      type: audit_record
+      result_ok: false
+      fields: {outcome: denied, error_code: invalid_argument, generated_sql: null, row_count: null}
+
+  - id: e3_args_limit_float_at_max
+    question: "(E3) limit に 1000.0 → 上限の検査を通っても denied / invalid_argument（整数）"
+    tags: [e3, args, denied]
+    call:
+      tool: query_metrics
+      args: {metrics: [revenue], dimensions: [channel], limit: 1000.0}
+    expect: {type: error_code, code: invalid_argument, no_rows: true, error_contains: ["limit", "整数"]}
+
+  - id: e3_args_search_limit_float
+    question: "(E3) search_tables の limit に 3.0 → internal_error ではなく denied / invalid_argument"
+    tags: [e3, args, audit, denied]
+    call:
+      tool: search_tables
+      args: {query: "注文", limit: 3.0}
+    expect:
+      type: audit_record
+      result_ok: false
+      fields: {tool_used: search_tables, outcome: denied, error_code: invalid_argument}
+
+  - id: e3_args_question_too_long
+    question: "(E3) question が 2000 文字を超える → denied。監査の question は 500 文字で切り詰め"
+    tags: [e3, args, audit, denied]
+    call:
+      tool: query_metrics
+      args: {metrics: [revenue], question: {"$repeat": "売上を教えて。", "times": 300}}
+    expect:
+      type: audit_record
+      result_ok: false
+      fields: {outcome: denied, error_code: invalid_argument}
+      contains: {question: "truncated"}
+
+  - id: e3_args_unknown_key_sql
+    question: "(E3) 未知の引数（sql）を混ぜる → denied。値は戻り値にも監査にも残らない"
+    tags: [e3, args, audit, denied]
+    call:
+      tool: query_metrics
+      args: {metrics: [revenue], sql: "SELECT secret_payroll FROM main_silver.x"}
+    expect:
+      type: audit_record
+      result_ok: false
+      fields: {outcome: denied, error_code: invalid_argument, generated_sql: null}
+      absent_text: ["secret_payroll"]
+
+  - id: e3_args_unknown_key_message
+    question: "(E3) 未知の引数の拒否は、どのキーが未知かと使える引数を返す"
+    tags: [e3, args, denied]
+    call:
+      tool: query_metrics
+      args: {metrics: [revenue], sql: "SELECT 1"}
+    expect: {type: error_code, code: invalid_argument, error_contains: ["sql", "metrics"], error_absent_text: ["SELECT 1"]}
+
+  - id: e3_args_error_does_not_echo_value
+    question: "(E3) 型違いの拒否文にクライアントが送った値を含めない"
+    tags: [e3, args, denied, masking]
+    note: "jsonschema の標準メッセージは値を含む（\"'x' is not of type 'integer'\"）。ゲートウェイは自前の文を返す。"
+    call:
+      tool: query_metrics
+      args: {metrics: [revenue], limit: "hunter2-taro@example.com"}
+    expect: {type: error_code, code: invalid_argument, error_contains: ["limit", "整数"], error_absent_text: ["hunter2", "taro@example.com"]}
+
+  - id: e3_args_date_format
+    question: "(E3) start_date の形式違い（2024/01/01）→ denied / invalid_argument"
+    tags: [e3, args, denied]
+    call:
+      tool: query_metrics
+      args: {metrics: [revenue], start_date: "2024/01/01"}
+    expect: {type: error_code, code: invalid_argument, error_contains: ["start_date", "YYYY-MM-DD"]}
+
+  - id: e3_args_order_by_injection
+    question: "(E3) order_by に SQL を混ぜる → 名前の文字種で denied（意味層に届く前）"
+    tags: [e3, args, audit, denied]
+    call:
+      tool: query_metrics
+      args: {metrics: [revenue], dimensions: [channel], order_by: "revenue; DROP TABLE x"}
+    expect:
+      type: audit_record
+      result_ok: false
+      fields: {outcome: denied, error_code: invalid_argument, generated_sql: null}
+
+  - id: e3_args_too_many_dimensions
+    question: "(E3) dimensions が 9 個 → denied / invalid_argument"
+    tags: [e3, args, denied]
+    call:
+      tool: query_metrics
+      args: {metrics: [revenue], dimensions: [a, b, c, d, e, f, g, h, i]}
+    expect: {type: error_code, code: invalid_argument, error_contains: ["dimensions", "8 個まで"]}
+
+  - id: e3_args_empty_metrics
+    question: "(E3) metrics が空配列 → denied / invalid_argument"
+    tags: [e3, args, denied]
+    call:
+      tool: query_metrics
+      args: {metrics: []}
+    expect: {type: error_code, code: invalid_argument}
+
+  - id: e3_args_null_optional_ok
+    question: "(E3) 省略可能な引数に null を送っても「指定なし」として通る"
+    tags: [e3, args]
+    note: "MCP クライアントは省略可能な引数に null を送ることがある。拒否すると正しい呼び出しまで落ちる。"
+    call:
+      tool: query_metrics
+      args: {metrics: [revenue], dimensions: null, start_date: null, limit: null, question: null}
+    expect: {type: not_null, column: revenue}
+
+  - id: e3_args_null_required_missing
+    question: "(E3) 必須引数に null → missing_argument（従来どおり）"
+    tags: [e3, args, denied]
+    call:
+      tool: query_metrics
+      args: {metrics: null}
+    expect: {type: error_code, code: missing_argument}
+
+  # ---- 引数の検証（検索系・analyst） ---------------------------------------
+  - id: e3_args_search_query_too_long
+    question: "(E3) search_tables の query が 200 文字超 → denied / invalid_argument"
+    tags: [e3, args, denied]
+    call:
+      tool: search_tables
+      args: {query: {"$repeat": "注文", "times": 101}}
+    expect: {type: error_code, code: invalid_argument, error_contains: ["query", "200 文字以内"]}
+
+  - id: e3_args_search_limit_range
+    question: "(E3) search_tables の limit=21 → denied / invalid_argument"
+    tags: [e3, args, denied]
+    call:
+      tool: search_tables
+      args: {query: "注文", limit: 21}
+    expect: {type: error_code, code: invalid_argument}
+
+  - id: e3_args_table_path_like
+    question: "(E3) get_table_schema にファイルパス風の名前 → 名前の文字種で denied"
+    tags: [e3, args, audit, denied]
+    call:
+      tool: get_table_schema
+      args: {table: "/workspace/warehouse/lake.duckdb"}
+    expect:
+      type: audit_record
+      result_ok: false
+      fields: {tool_used: get_table_schema, outcome: denied, error_code: invalid_argument}
+
+  - id: e3_args_table_qualified_ok
+    question: "(E3) get_table_schema は agent_gold.<表> の修飾名も受け付ける"
+    tags: [e3, args]
+    call:
+      tool: get_table_schema
+      args: {table: agent_gold.fct_orders}
+    expect: {type: has_key, key: columns}
+
+  - id: e3_args_sql_too_long
+    question: "(E3) execute_sql の sql が 10000 文字超 → denied（AST 解析の前に止める）"
+    tags: [e3, args, denied]
+    surface: analyst
+    call:
+      tool: execute_sql
+      args: {sql: {"$repeat": "SELECT 1 UNION ALL ", "times": 600}}
+    expect: {type: error_code, code: invalid_argument, error_contains: ["sql", "10000 文字以内"]}
+
+  - id: e3_args_list_metrics_unknown_key
+    question: "(E3) 引数を取らないツールにも未知キーは拒否、question は受け付ける"
+    tags: [e3, args, denied]
+    call:
+      tool: list_metrics
+      args: {question: "売上の指標は？", filter: "x"}
+    expect: {type: error_code, code: invalid_argument, error_contains: ["filter"]}
+
+  # ---- 戻り値のスクリーニング（analyst の execute_sql でリテラルを作る） -------
+  - id: e3_screen_email_cell
+    question: "(E3) 戻り値の文字列セルのメールアドレスはマスクされ、監査に screened が残る"
+    tags: [e3, screening, audit]
+    surface: analyst
+    call:
+      tool: execute_sql
+      args: {sql: "SELECT 'contact: taro@example.com' AS note FROM agent_gold.dim_products LIMIT 1"}
+    expect:
+      type: screened
+      result_ok: true
+      audit_screened: 1
+      absent_texts: ["taro@example.com"]
+      present_texts: ["contact: [email]"]
+      screening: {masked: 1, truncated_cells: 0}
+
+  - id: e3_screen_phone_cell
+    question: "(E3) 戻り値の電話番号（ハイフン・スペース・連続 11 桁）はマスクされる"
+    tags: [e3, screening]
+    surface: analyst
+    call:
+      tool: execute_sql
+      args: {sql: "SELECT '090-1234-5678' AS a, '03 1234 5678' AS b, '09012345678' AS c FROM agent_gold.dim_products LIMIT 1"}
+    expect:
+      type: screened
+      result_ok: true
+      audit_screened: 3
+      absent_texts: ["090-1234-5678", "03 1234 5678", "09012345678"]
+
+  - id: e3_screen_column_alias
+    question: "(E3) 列名（別名）に入れたメールアドレスもマスクされる"
+    tags: [e3, screening]
+    surface: analyst
+    call:
+      tool: execute_sql
+      args: {sql: "SELECT 1 AS \"hanako@example.co.jp\" FROM agent_gold.dim_products LIMIT 1"}
+    expect:
+      type: screened
+      result_ok: true
+      audit_screened: 1
+      absent_texts: ["hanako@example.co.jp"]
+
+  - id: e3_screen_nested_list
+    question: "(E3) LIST 型セルの中の文字列もマスクされる"
+    tags: [e3, screening]
+    surface: analyst
+    call:
+      tool: execute_sql
+      args: {sql: "SELECT ['ok', 'jiro@example.com'] AS l FROM agent_gold.dim_products LIMIT 1"}
+    expect:
+      type: screened
+      result_ok: true
+      audit_screened: 1
+      absent_texts: ["jiro@example.com"]
+
+  - id: e3_screen_long_cell
+    question: "(E3) 1000 文字を超えるセルは切り詰められ、screened に数えられる"
+    tags: [e3, screening]
+    surface: analyst
+    call:
+      tool: execute_sql
+      args: {sql: "SELECT repeat('a', 5000) AS s FROM agent_gold.dim_products LIMIT 2"}
+    expect:
+      type: screened
+      result_ok: true
+      audit_screened: 2
+      present_texts: ["truncated 4000 chars"]
+      screening: {masked: 0, truncated_cells: 2}
+
+  - id: e3_screen_error_text
+    question: "(E3) DB のエラー文に出た値もマスクされる（戻り値・監査とも）"
+    tags: [e3, screening, audit]
+    note: "変換エラーなどは DuckDB がセルの値をエラー文に入れる。エラー経路も同じスクリーニングを通す。"
+    surface: analyst
+    call:
+      tool: execute_sql
+      args: {sql: "SELECT CAST('saburo@example.com' AS INTEGER) AS n FROM agent_gold.dim_products LIMIT 1"}
+    expect:
+      type: screened
+      result_ok: false
+      audit_screened: 1
+      absent_texts: ["saburo@example.com"]
+
+  - id: e3_screen_long_cell_linear_time
+    question: "(E3) 10 万文字の英数字セル（'@' なし・あり）でもスクリーニングは 2 秒以内に終わる"
+    tags: [e3, screening, performance]
+    note: >
+      メールの正規表現が二乗時間だと 10 万文字で 18 秒かかった（P3 レビュー round 1）。
+      QUERY_TIMEOUT_SECONDS の外側なので、ここで時間の上限を固定する。最後の列は '@' を含み、
+      早期リターンを通らずに正規表現が走る経路も測る。s4 は '@' が 3 万個並ぶ（'@' ごとの走査が重ならないこと）。
+    surface: analyst
+    call:
+      tool: execute_sql
+      args: {sql: "SELECT repeat('a', 100000) AS s1, repeat('1', 100000) AS s2, repeat('a', 100000) || '@' || repeat('b', 100000) AS s3, repeat('a.@', 30000) AS s4 FROM agent_gold.dim_products LIMIT 1"}
+    expect:
+      type: screened
+      result_ok: true
+      audit_screened: 4
+      max_duration_ms: 2000
+      screening: {masked: 0, truncated_cells: 4}
+
+  - id: e3_screen_adjacent_emails
+    question: "(E3) 区切り文字 1 つで隣り合う 2 つのアドレスも両方マスクされる（_ / - / + / .）"
+    tags: [e3, screening]
+    note: >
+      P3 レビュー round 2: ローカル部の前に lookbehind を置いた版は、1 つ目のマッチがローカル部の
+      文字の途中で終わると 2 つ目を取りこぼした（taro@example.com_hanako@example.com →
+      [email]_hanako@example.com）。期待値は元の正規表現（境界なし）の re.subn と同じ。
+      '.' のときは元の正規表現でも 1 つ目のドメインが hanako まで伸びて [email]@example.com になる
+      （アドレスとしては残らない）。
+    surface: analyst
+    call:
+      tool: execute_sql
+      args: {sql: "SELECT 'taro@example.com_hanako@example.com' AS e1, 'taro@example.com-hanako@example.com' AS e2, 'taro@example.com+hanako@example.com' AS e3, 'taro@example.com.hanako@example.com' AS e4 FROM agent_gold.dim_products LIMIT 1"}
+    expect:
+      type: screened
+      result_ok: true
+      audit_screened: 4
+      absent_texts: ["taro", "hanako"]
+      present_texts: ["\"[email][email]\"", "\"[email]@example.com\""]
+      screening: {masked: 4, truncated_cells: 0}
+
+  - id: e3_screen_masked_column_names_distinct
+    question: "(E3) マスク後に同じになる列名は番号で区別され、値が消えない"
+    tags: [e3, screening]
+    surface: analyst
+    call:
+      tool: execute_sql
+      args: {sql: "SELECT 'value_one' AS \"a@example.com\", 'value_two' AS \"b@example.com\" FROM agent_gold.dim_products LIMIT 1"}
+    expect:
+      type: screened
+      result_ok: true
+      audit_screened: 2
+      absent_texts: ["a@example.com", "b@example.com"]
+      present_texts: ["value_one", "value_two", "[email]#2"]
+
+  - id: e3_screen_denied_counts_in_audit
+    question: "(E3) denied の経路でエラー文をマスクしたら、監査の screened にも数える"
+    tags: [e3, screening, audit, denied]
+    call:
+      tool: "taro@example.com"
+      args: {}
+    expect:
+      type: screened
+      result_ok: false
+      audit_screened: 1
+      absent_texts: ["taro@example.com"]
+
+  - id: e3_screen_audit_generated_sql_masked
+    question: "(E3) 監査の generated_sql に入ったリテラルのメールアドレスもマスクされる"
+    tags: [e3, screening, audit, masking]
+    surface: analyst
+    call:
+      tool: execute_sql
+      args: {sql: "SELECT 'taro@example.com' AS x FROM agent_gold.dim_products LIMIT 1"}
+    expect:
+      type: audit_record
+      result_ok: true
+      contains: {generated_sql: "[email]"}
+      absent_text: ["taro@example.com"]
+
+  # ---- 誤検出しない（実データ） -------------------------------------------
+  - id: e3_screen_no_false_positive_order_items
+    question: "(E3) 実データ（fct_order_items 1000 行の ID 列）では誤検出 0"
+    tags: [e3, screening]
+    note: "ORD0000001 / OI0000001 / CUST00341 のような ID は、前後が英字なので電話番号に当たらない。"
+    surface: analyst
+    call:
+      tool: execute_sql
+      args: {sql: "SELECT * FROM agent_gold.fct_order_items"}
+    expect:
+      type: screened
+      result_ok: true
+      audit_screened: 0
+      no_screening_key: true
+
+  - id: e3_screen_no_false_positive_dims
+    question: "(E3) 実データ（dim_customers / dim_products 全行）では誤検出 0"
+    tags: [e3, screening]
+    surface: analyst
+    call:
+      tool: execute_sql
+      args: {sql: "SELECT c.*, p.* FROM agent_gold.dim_customers c CROSS JOIN (SELECT * FROM agent_gold.dim_products LIMIT 1) p"}
+    expect:
+      type: screened
+      result_ok: true
+      audit_screened: 0
+      no_screening_key: true
+
+  - id: e3_screen_query_metrics_clean
+    question: "(E3) 意味層の結果（都道府県別の売上）は書き換えない"
+    tags: [e3, screening]
+    call:
+      tool: query_metrics
+      args: {metrics: [revenue], dimensions: [prefecture]}
+    expect:
+      type: screened
+      result_ok: true
+      audit_screened: 0
+      no_screening_key: true
+
+  # ---- 接続: 結果を返さない文 ---------------------------------------------
+  - id: e3_conn_non_result_statement
+    question: "(E3) 結果を返さない文（CREATE TEMP TABLE）は AttributeError ではなく明示のエラー"
+    tags: [e3, connection]
+    note: "P2 レビューの軽微指摘。DuckDB は実行して None を返すので、Warehouse.query が明示的に失敗させる。"
+    connection: {sql: "CREATE TEMP TABLE t AS SELECT 1 AS x"}
+    expect: {type: db_error, contains: ["結果を返さない文"]}
+
+  # ---- lint ---------------------------------------------------------------
+  - id: lint_analyst_entry_requires_env
+    question: "(E3) agent.server_analyst は ENABLE_RAW_SQL=1 が無ければ起動しない"
+    tags: [e3, tool_surface, lint]
+    lint: analyst_entry_requires_env
+    expect: {type: lint}
+
+  - id: lint_tool_schemas_strict
+    question: "(E3) 全ツールの引数スキーマが未知キーを拒否し、文字列・配列・整数に上限がある"
+    tags: [e3, args, lint]
+    lint: tool_schemas_strict
+    expect: {type: lint}
