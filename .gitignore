@@ -17,6 +17,7 @@ dbt/seeds/*.csv
 
 # eval 実行結果
 evals/last_run.json
+evals/last_regen.json
 
 # Python
 __pycache__/

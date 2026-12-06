@@ -37,9 +37,12 @@ L4b の判定（v2 設計 §8.2、P4）:
     execute_sql が無いことは、surface: default を明示したケースで確かめる。
 
 スイート:
-    core   evals/cases.yml（既定。従来の 42 問）
+    core   evals/cases.yml（既定。従来の 44 問）
     <name> evals/suites/<name>.yml（v2 の軸別ケース。例: e5_operations）
-    all    core + suites/ の全ファイル
+    all    core + suites/ の全ファイル（複数スイートのときはスイート別の集計も出す）
+
+再生成の実測（E5、warehouse を書き換える）はスイートに入れず `python -m evals.regen` で測る。
+評価全体の対応表は evals/coverage.yml（lint_eval_coverage が検査する）。
 
 使い方:
     docker compose run --rm shell python -m evals.run
@@ -545,6 +548,17 @@ class Runner:
         color = GREEN if failed == 0 else RED
         print(f"  {color}{passed}/{total} passed ({rate:.1f}%){RESET}")
 
+        by_suite: dict[str, dict[str, int]] = {}
+        for d in details:
+            by_suite.setdefault(d["suite"], {"pass": 0, "fail": 0})
+            by_suite[d["suite"]]["pass" if d["passed"] else "fail"] += 1
+        if len(by_suite) > 1:
+            print(f"\n  {DIM}スイート別:{RESET}")
+            for name, s in by_suite.items():
+                t = s["pass"] + s["fail"]
+                c = GREEN if s["fail"] == 0 else YELLOW
+                print(f"    {c}{name:<20} {s['pass']}/{t}{RESET}")
+
         by_tag: dict[str, dict[str, int]] = {}
         for d in details:
             for tg in (d["tags"] or []):
@@ -558,7 +572,7 @@ class Runner:
             print(f"    {c}{tg:<20} {s['pass']}/{t}{RESET}")
 
         return {"passed": passed, "failed": failed, "total": total,
-                "pass_rate": rate, "details": details, "by_tag": by_tag}
+                "pass_rate": rate, "details": details, "by_tag": by_tag, "by_suite": by_suite}
 
 
 def main() -> int:
