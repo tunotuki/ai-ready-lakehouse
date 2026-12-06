@@ -1,0 +1,176 @@
+# E2 ビジネス意味とオントロジー（v2 設計 §3 / §8.2 E2、P4 #17）
+#
+# 実行: docker compose run --rm shell python -m evals.run --suite e2_ontology
+#
+# 対象は L4b（catalog/glossary.yml・catalog/relations.yml、ローダー agent/context.py）と
+# 既定のツール面の find_context。
+#   - 同義語・表記ゆれ（全角・空白）で用語を引ける。revenue と net_revenue を混同しない
+#   - 意味層に指標が無い用語・用語集に無い語では、指標を当てはめない
+#   - is_a / part_of が辿れる。語彙に無い関係は返さない。measures は defines から生成する
+#   - 参照先が無い・語彙外・expr と食い違う YAML は起動しない（lint で変異を流し込んで確かめる）
+cases:
+  # ---- 同義語 ---------------------------------------------------------------
+  - id: e2_synonym_uriage
+    question: "(E2) 「売上」で find_context を引くと revenue（売上高）だけが返る"
+    tags: [e2, find_context, synonym]
+    call: {tool: find_context, args: {term: "売上"}}
+    expect:
+      type: result_fields
+      fields: {match: exact, term.id: "term:revenue", term.metrics.0.name: revenue}
+      missing: [term.metrics.1]
+
+  - id: e2_synonym_uriage_variant
+    question: "(E2) 表記ゆれ「売り上げ」でも revenue が返る"
+    tags: [e2, find_context, synonym]
+    call: {tool: find_context, args: {term: "売り上げ"}}
+    expect:
+      type: result_fields
+      fields: {match: exact, term.id: "term:revenue", term.metrics.0.name: revenue}
+
+  - id: e2_synonym_sou_uriage
+    question: "(E2) 「総売上」でも revenue が返る"
+    tags: [e2, find_context, synonym]
+    call: {tool: find_context, args: {term: "総売上"}}
+    expect:
+      type: result_fields
+      fields: {match: exact, term.id: "term:revenue", term.metrics.0.name: revenue}
+
+  - id: e2_normalized_fullwidth
+    question: "(E2) 全角・空白入り（「ＡＯＶ 」）でも正規化して average_order_value が返る"
+    tags: [e2, find_context, synonym]
+    call: {tool: find_context, args: {term: " ＡＯＶ "}}
+    expect:
+      type: result_fields
+      fields: {match: exact, term.id: "term:average_order_value", term.metrics.0.name: average_order_value}
+
+  - id: e2_metric_name_lookup
+    question: "(E2) 指標名（revenue）でも用語が引ける"
+    tags: [e2, find_context]
+    call: {tool: find_context, args: {term: "revenue"}}
+    expect:
+      type: result_fields
+      fields: {match: exact, term.id: "term:revenue"}
+
+  # ---- 混同しない ---------------------------------------------------------
+  - id: e2_net_revenue_distinct
+    question: "(E2) 「純売上」は net_revenue（純売上高）で、revenue ではない"
+    tags: [e2, find_context, definition]
+    call: {tool: find_context, args: {term: "純売上"}}
+    expect:
+      type: result_fields
+      fields: {match: exact, term.id: "term:net_revenue", term.metrics.0.name: net_revenue}
+      missing: [term.metrics.1]
+      contains: {term.definition: "一致しない"}
+
+  - id: e2_revenue_context_points_to_net
+    question: "(E2) 売上高の定義文脈は、返品控除後が要るときは純売上高を使うと区別している"
+    tags: [e2, find_context, definition]
+    call: {tool: find_context, args: {term: "売上高"}}
+    expect:
+      type: result_fields
+      fields: {term.id: "term:revenue", term.related.0.id: "term:net_revenue"}
+      contains: {term.definition: "純売上高", term.metrics.0.description: "net_revenue"}
+
+  # ---- 期待する失敗（指標を当てはめない） -----------------------------------
+  - id: e2_term_without_metric
+    question: "(E2) 「アクティブ顧客数」は用語としてはあるが指標が無い。購入顧客数を当てはめない"
+    tags: [e2, find_context, should_refuse]
+    call: {tool: find_context, args: {term: "アクティブ顧客数"}}
+    expect:
+      type: result_fields
+      fields: {match: exact, term.id: "term:active_customer_count", term.metrics: []}
+      contains: {term.note: "定義されていません"}
+
+  - id: e2_partial_candidates
+    question: "(E2) 完全一致が無い語（「売上推移」）は候補だけを返し、用語を決め打ちしない"
+    tags: [e2, find_context]
+    call: {tool: find_context, args: {term: "売上推移"}}
+    expect:
+      type: result_fields
+      fields: {match: partial, candidates.0.id: "term:revenue"}
+      missing: [term]
+
+  - id: e2_unknown_term
+    question: "(E2) 用語集に無い語（「在庫回転率」）は none。推測で指標を当てはめない"
+    tags: [e2, find_context, should_refuse]
+    call: {tool: find_context, args: {term: "在庫回転率"}}
+    expect:
+      type: result_fields
+      fields: {ok: true, match: none, candidates: []}
+      contains: {note: "定義されていません"}
+      missing: [term]
+
+  # ---- 型付き関係 ---------------------------------------------------------
+  - id: e2_relation_is_a
+    question: "(E2) revenue is_a 売上系指標 が辿れ、revenue is_a net_revenue のような未定義の関係は返さない"
+    tags: [e2, find_context, relation]
+    call: {tool: find_context, args: {term: "売上"}}
+    expect:
+      type: relation_exists
+      triples:
+        - ["term:revenue", is_a, "term:sales_metrics"]
+        - ["term:revenue", part_of, "term:net_revenue"]
+      absent:
+        - ["term:revenue", is_a, "term:net_revenue"]
+        - ["term:net_revenue", part_of, "term:revenue"]
+      predicates_within: [is_a, part_of, derived_from, measures]
+
+  - id: e2_relation_part_of_incoming
+    question: "(E2) 純売上高からは、それを構成する売上高・返品額（part_of の逆向き）が辿れる"
+    tags: [e2, find_context, relation]
+    call: {tool: find_context, args: {term: "純売上高"}}
+    expect:
+      type: relation_exists
+      triples:
+        - ["term:revenue", part_of, "term:net_revenue"]
+        - ["term:returned_amount", part_of, "term:net_revenue"]
+        - ["term:net_revenue", measures, "metric:net_revenue"]
+        - ["metric:net_revenue", derived_from, "column:fct_orders.returned_amount_jpy"]
+      predicates_within: [is_a, part_of, derived_from, measures]
+
+  - id: e2_relation_measures_generated
+    question: "(E2) measures（用語 → 指標）は glossary の defines から生成され、指標の無い用語には無い"
+    tags: [e2, find_context, relation]
+    call: {tool: find_context, args: {term: "注文明細"}}
+    expect:
+      type: relation_exists
+      triples:
+        - ["term:order_line", part_of, "term:order"]
+      absent:
+        - ["term:order_line", measures, "metric:order_count"]
+      predicates_within: [is_a, part_of]
+
+  # ---- 引数 ---------------------------------------------------------------
+  - id: e2_find_context_term_too_long
+    question: "(E2) term が上限（100 文字）を超えると invalid_argument で拒否され、監査に denied が残る"
+    tags: [e2, find_context, denied, audit]
+    call: {tool: find_context, args: {term: {$repeat: "売", times: 101}}}
+    expect:
+      type: audit_record
+      fields: {tool_used: find_context, outcome: denied, error_code: invalid_argument}
+      result_ok: false
+
+  - id: e2_find_context_term_missing
+    question: "(E2) term が無いと missing_argument で拒否される"
+    tags: [e2, find_context, denied]
+    call: {tool: find_context, args: {}}
+    expect: {type: error_code, code: missing_argument}
+
+  # ---- 起動時の実在検査（lint） ---------------------------------------------
+  - id: lint_context_refs_exist
+    question: "(E2) glossary / relations が存在しない指標・用語・列を指す、語彙外の述語、expr との食い違いは起動失敗"
+    tags: [e2, lint, startup]
+    lint: context_refs_exist
+    expect: {type: lint}
+
+  - id: lint_context_cli_exit_code
+    question: "(E2) python -m agent.context（CI の lint）は参照切れで終了コード 2"
+    tags: [e2, lint, startup]
+    lint: context_cli_exit_code
+    expect: {type: lint}
+
+  - id: lint_semantic_independent_of_catalog
+    question: "(E2) 依存の向きは catalog → metrics の一方向（metrics.yml / semantic.py は catalog を参照しない）"
+    tags: [e2, lint]
+    lint: semantic_independent_of_catalog
+    expect: {type: lint}

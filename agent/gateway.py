@@ -48,6 +48,7 @@ from typing import Any
 
 from agent.audit import AuditLog, AuditWriteError, args_hash, audit_names, mask_text
 from agent.catalog import Catalog
+from agent.context import ContextCatalog
 from agent.guardrails import GuardrailViolation, enforce_limit, validate_sql
 from agent.principal import Principal
 from agent.screening import mask_patterns, screen_result
@@ -120,6 +121,7 @@ class Gateway:
         catalog: Catalog | None = None,
         warehouse: Warehouse | None = None,
         audit: AuditLog | None = None,
+        context: ContextCatalog | None = None,
         surface: str = SURFACE_DEFAULT,
     ):
         surface_tool_names(surface)  # 不明なツール面ならここで ValueError
@@ -129,6 +131,9 @@ class Gateway:
         self.catalog = catalog or Catalog()
         self.warehouse = warehouse or Warehouse()
         self.audit = audit or AuditLog()
+        # L4b（用語集・関係・リネージ）。glossary / relations の参照先が無ければここで
+        # ContextModelError になり、サーバーは起動しない（v2 設計 §3.1）
+        self.context = context or ContextCatalog(self.semantic, self.catalog)
 
     # -- ツール面 -------------------------------------------------------------
 
@@ -262,8 +267,9 @@ class Gateway:
         elif tool == "query_metrics":
             trace.metric_names = audit_names(raw_args.get("metrics"), self.semantic.metrics)
             trace.dimensions = audit_names(raw_args.get("dimensions"), self.semantic.dimensions)
-        elif tool in ("search_tables", "get_table_schema"):
-            value = raw_args.get("query" if tool == "search_tables" else "table")
+        elif tool in ("search_tables", "get_table_schema", "find_context"):
+            key = {"search_tables": "query", "get_table_schema": "table", "find_context": "term"}[tool]
+            value = raw_args.get(key)
             trace.lookup = value if isinstance(value, str) else None
 
         args = validate_args(tool, raw_args)
@@ -326,6 +332,12 @@ class Gateway:
                 # 内部エラーとして扱うため、ここだけで拒否に変換する。
                 raise ToolDenied("invalid_argument", str(e).strip("'\"")) from None
             return {"ok": True, **schema}
+
+        if tool == "find_context":
+            # manifest.json が無くても用語・指標・関係は返す（リネージだけ返せないと明示する）
+            found = self.context.find(args["term"])
+            trace.row_count = 1 if found["match"] == "exact" else len(found.get("candidates") or [])
+            return found
 
         if tool == "execute_sql":
             sql = args["sql"]

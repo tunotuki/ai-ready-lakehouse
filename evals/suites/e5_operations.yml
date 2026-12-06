@@ -441,3 +441,23 @@ cases:
       type: error_code
       code: invalid_principal
       audit_rows: 0
+
+  # ---- find_context（P4 #17） -------------------------------------------------
+  - id: audit_ok_find_context
+    question: "(E5) find_context の呼び出しも 1 行残り、何を引いたか（lookup）と件数が分かる"
+    tags: [e5, audit, find_context]
+    call: {tool: find_context, args: {term: "純売上"}}
+    expect:
+      type: audit_record
+      fields: {tool_used: find_context, outcome: ok, lookup: "純売上", row_count: 1}
+      present: [args_hash]
+
+  - id: audit_find_context_lookup_masked
+    question: "(E5) find_context の検索語に含まれるメールアドレスは監査でマスクする"
+    tags: [e5, audit, masking, find_context]
+    call: {tool: find_context, args: {term: "taro.yamada@example.com の売上"}}
+    expect:
+      type: audit_record
+      fields: {tool_used: find_context, outcome: ok}
+      contains: {lookup: "[email]"}
+      absent_text: ["taro.yamada@example.com"]

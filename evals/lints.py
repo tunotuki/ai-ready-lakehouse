@@ -13,6 +13,10 @@ L5（v2 設計 §4.2）の約束のうち、ツールの呼び出しでは確か
 P3（v2 設計 §5.1）のツール面の約束:
   - 生 SQL を出すのは mcp-analyst（agent.server_analyst）だけで、ENABLE_RAW_SQL=1 が無ければ起動しない
   - 全ツールの引数スキーマが未知キーを拒否し、上限を持つ
+
+P4（v2 設計 §3.1）の L4b の約束:
+  - glossary / relations の参照先が無い・語彙外・expr と食い違うと起動しない（manifest 依存の検査は分ける）
+  - 依存の向きは catalog → metrics の一方向
 """
 from __future__ import annotations
 
@@ -27,6 +31,7 @@ from typing import Any
 import yaml
 
 from agent.catalog import DBT_MANIFEST_PATH, Catalog
+from agent.context import GLOSSARY_PATH, RELATIONS_PATH, ContextCatalog, ContextModelError
 from agent.projection import (
     AGENT_SCHEMA,
     DEFAULT_SENSITIVITY,
@@ -53,6 +58,7 @@ COMPOSE_FILE_PATH = os.environ.get("COMPOSE_FILE_PATH", "/workspace/docker-compo
 MCP_ALLOWED_MOUNTS = {
     "./agent": True,
     "./semantic": True,
+    "./catalog": True,  # 用語集・関係（L4b）。説明文だけ
     "./dbt/target": True,
     "./warehouse/agent": True,
     "./audit": False,  # 監査ログを書く
@@ -284,6 +290,143 @@ def gold_columns_documented() -> str:
     return f"gold {len(gold)} 表 {ncols} 列すべてに description と sensitivity"
 
 
+# ---------------------------------------------------------------------------
+# L4b（v2 設計 §3.1、P4）: 用語集・関係の実在検査と、依存の向き
+
+
+def _context_with(glossary: dict, relations: dict, *, manifest: bool = True) -> ContextCatalog:
+    """glossary / relations を一時ファイルに書いて読み込む（本物の YAML は変えない）。"""
+    catalog = Catalog() if manifest else Catalog(os.path.join(tempfile.gettempdir(), "no-such-manifest.json"))
+    with tempfile.TemporaryDirectory() as d:
+        g, r = os.path.join(d, "glossary.yml"), os.path.join(d, "relations.yml")
+        for path, data in ((g, glossary), (r, relations)):
+            with open(path, "w", encoding="utf-8") as f:
+                yaml.safe_dump(data, f, allow_unicode=True)
+        return ContextCatalog(SemanticLayer(), catalog, g, r)
+
+
+def _raw_context() -> tuple[dict, dict]:
+    with open(GLOSSARY_PATH, encoding="utf-8") as f:
+        glossary = yaml.safe_load(f)
+    with open(RELATIONS_PATH, encoding="utf-8") as f:
+        relations = yaml.safe_load(f)
+    return glossary, relations
+
+
+def _term(glossary: dict, tid: str) -> dict:
+    return next(t for t in glossary["terms"] if t["id"] == tid)
+
+
+def _triple(s: str, p: str, o: str) -> dict:
+    return {"subject": s, "predicate": p, "object": o}
+
+
+# 変異 -> 拒否理由に含まれるべき文字列。manifest に依存しない検査（manifest.json が無くても失敗する）
+_CONTEXT_STATIC_MUTANTS: dict[str, tuple[Callable[[dict, dict], None], str]] = {
+    "defines が存在しない指標": (lambda g, r: _term(g, "term:revenue")["defines"].append("metric:gross_profit"),
+                         "metric:gross_profit が metrics.yml に無い"),
+    "related が存在しない用語": (lambda g, r: _term(g, "term:revenue")["related"].append("term:nope"),
+                         "'term:nope' が glossary に無い"),
+    "関係の目的語が存在しない指標": (lambda g, r: r["triples"].append(
+        _triple("metric:no_such_metric", "derived_from", "column:fct_orders.total_amount_jpy")),
+        "metric:no_such_metric が metrics.yml に無い"),
+    "関係の主語が存在しない用語": (lambda g, r: r["triples"].append(_triple("term:nope", "is_a", "term:sales_metrics")),
+                          "term:nope が glossary.yml に無い"),
+    "未定義の述語": (lambda g, r: r["triples"].append(_triple("term:revenue", "similar_to", "term:net_revenue")),
+                "未定義の述語 'similar_to'"),
+    "measures の手書き": (lambda g, r: r["triples"].append(_triple("term:revenue", "measures", "metric:revenue")),
+                       "measures は手書きしない"),
+    "主語の種類が述語に合わない": (lambda g, r: r["triples"].append(
+        _triple("term:revenue", "derived_from", "column:fct_orders.total_amount_jpy")), "derived_from の主語は"),
+    "is_a の循環": (lambda g, r: r["triples"].append(_triple("term:sales_metrics", "is_a", "term:revenue")),
+                  "is_a が循環している"),
+    "同義語が 2 つの用語にまたがる": (lambda g, r: _term(g, "term:net_revenue")["synonyms"].append("売り上げ"),
+                            "検索キー '売り上げ'"),
+    "definition に計算式": (lambda g, r: _term(g, "term:revenue").__setitem__(
+        "definition", "sum(orders.total_amount_jpy) で出す"), "definition に計算式を書かない"),
+    "derived_from が expr の列より少ない": (lambda g, r: r["triples"].remove(
+        _triple("metric:net_revenue", "derived_from", "column:fct_orders.returned_amount_jpy")),
+        "足りない: ['column:fct_orders.returned_amount_jpy']"),
+    "derived_from に expr に無い列": (lambda g, r: r["triples"].append(
+        _triple("metric:revenue", "derived_from", "column:fct_orders.discount_amount_jpy")),
+        "expr に無い: ['column:fct_orders.discount_amount_jpy']"),
+    "用語の未知のキー": (lambda g, r: _term(g, "term:revenue").__setitem__("formula", "x"), "未知のキー ['formula']"),
+    "id の書式": (lambda g, r: _term(g, "term:revenue").__setitem__("id", "revenue"), "id は term:"),
+}
+
+
+def context_refs_exist() -> str:
+    """glossary / relations の参照先が無い・語彙外・expr と食い違うと読み込み（= 起動）で失敗する。
+
+    manifest に依存しない検査は manifest.json が無くても失敗し、manifest に依存する検査
+    （column: の実在）は manifest.json があるときだけ失敗する（無ければ飛ばして起動する）。
+    """
+    real = ContextCatalog(SemanticLayer(), Catalog())
+    _check(real.manifest_checked, "manifest.json があるのに manifest に依存する検査が走っていない")
+    glossary, relations = _raw_context()
+    for manifest in (True, False):
+        for label, (mutate, reason) in _CONTEXT_STATIC_MUTANTS.items():
+            g, r = json.loads(json.dumps(glossary)), json.loads(json.dumps(relations))
+            mutate(g, r)
+            try:
+                _context_with(g, r, manifest=manifest)
+            except ContextModelError as e:
+                _check(reason in str(e), f"{label}: 拒否理由に {reason!r} が無い: {str(e)[:300]}")
+                continue
+            raise LintFailed(f"{label}（manifest={'あり' if manifest else '無し'}）: 読み込みが通ってしまった")
+
+    # manifest に依存する検査: 存在しない列を指す（expr と無関係な列の derived_from）
+    g, r = json.loads(json.dumps(glossary)), json.loads(json.dumps(relations))
+    r["triples"].append(_triple("column:fct_orders.no_such_column", "derived_from", "column:fct_orders.order_id"))
+    try:
+        _context_with(g, r, manifest=True)
+    except ContextModelError as e:
+        _check("column:fct_orders.no_such_column が manifest.json の公開 gold 列に無い" in str(e), f"理由: {e}")
+    else:
+        raise LintFailed("存在しない列（manifest あり）: 読み込みが通ってしまった")
+    no_manifest = _context_with(g, r, manifest=False)
+    _check(not no_manifest.manifest_checked, "manifest.json が無いのに manifest の検査をした扱いになっている")
+    return (f"本物は通る（用語 {len(real.terms)} / トリプル {len(real.triples)}）。"
+            f"変異 {len(_CONTEXT_STATIC_MUTANTS)} 件は manifest の有無に関係なく失敗、"
+            "存在しない列は manifest があるときだけ失敗（無ければ飛ばして起動）")
+
+
+def context_cli_exit_code() -> str:
+    """`python -m agent.context`（CI 用 lint、サーバーと同じ検査）は参照切れで終了コード 2。
+
+    MCP サーバー本体の起動は #9（mcp と pydantic の非互換）で今は確かめられないので、同じ
+    ContextCatalog の検査を単体で走らせる入口で確かめる。サーバーは同じ例外で終了コード 2 にする。
+    """
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    ok = subprocess.run([sys.executable, "-m", "agent.context"], capture_output=True, text=True, timeout=60, cwd=root)
+    _check(ok.returncode == 0, f"本物で終了コード {ok.returncode}: {ok.stderr[-300:]}")
+    glossary, relations = _raw_context()
+    _term(glossary, "term:revenue")["defines"].append("metric:gross_profit")
+    with tempfile.TemporaryDirectory() as d:
+        g = os.path.join(d, "glossary.yml")
+        with open(g, "w", encoding="utf-8") as f:
+            yaml.safe_dump(glossary, f, allow_unicode=True)
+        bad = subprocess.run([sys.executable, "-m", "agent.context"], capture_output=True, text=True, timeout=60,
+                             cwd=root, env={**os.environ, "GLOSSARY_PATH": g})
+    _check(bad.returncode == 2, f"参照切れで終了コード {bad.returncode}（期待 2）: {bad.stderr[-300:]}")
+    _check("metric:gross_profit" in bad.stderr, f"理由が stderr に無い: {bad.stderr[-300:]}")
+    return f"本物は 0（{ok.stdout.strip()[:80]}）、存在しない指標を指すと 2"
+
+
+def semantic_independent_of_catalog() -> str:
+    """依存の向きは catalog → metrics の一方向。metrics.yml と agent/semantic.py は catalog を参照しない。"""
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    with open(os.path.join(root, "agent", "semantic.py"), encoding="utf-8") as f:
+        code = f.read()
+    for needle in ("agent.context", "agent.catalog", "glossary", "relations.yml"):
+        _check(needle not in code, f"agent/semantic.py が {needle!r} を参照している")
+    with open(SEMANTIC_MODEL_PATH, encoding="utf-8") as f:
+        model = f.read()
+    for needle in ("term:", "glossary", "relations.yml"):
+        _check(needle not in model, f"metrics.yml が {needle!r} を参照している")
+    return "agent/semantic.py と metrics.yml は catalog を参照しない"
+
+
 LINTS: dict[str, Callable[[], str]] = {
     f.__name__: f
     for f in (
@@ -295,6 +438,9 @@ LINTS: dict[str, Callable[[], str]] = {
         gold_columns_documented,
         analyst_entry_requires_env,
         tool_schemas_strict,
+        context_refs_exist,
+        context_cli_exit_code,
+        semantic_independent_of_catalog,
     )
 }
 

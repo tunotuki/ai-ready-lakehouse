@@ -31,6 +31,8 @@ services:
     volumes:
       - ./agent:/workspace/agent:ro
       - ./semantic:/workspace/semantic:ro
+      # 用語集・関係（L4b）。説明文だけでデータは含まない
+      - ./catalog:/workspace/catalog:ro
       # カタログは manifest.json の説明文だけを読む（データは含まない）
       - ./dbt/target:/workspace/dbt/target:ro
       # エージェントに渡すデータは射影だけ。読み取り専用
@@ -40,6 +42,8 @@ services:
       WAREHOUSE_PATH: /workspace/warehouse/agent/agent.duckdb
       DBT_MANIFEST_PATH: /workspace/dbt/target/manifest.json
       SEMANTIC_MODEL_PATH: /workspace/semantic/metrics.yml
+      GLOSSARY_PATH: /workspace/catalog/glossary.yml
+      RELATIONS_PATH: /workspace/catalog/relations.yml
       MAX_ROWS: "1000"
       QUERY_TIMEOUT_SECONDS: "30"
       AUDIT_LOG_PATH: /workspace/audit/audit.jsonl
@@ -64,6 +68,8 @@ services:
     volumes:
       - ./agent:/workspace/agent:ro
       - ./semantic:/workspace/semantic:ro
+      # 用語集・関係（L4b）。説明文だけでデータは含まない
+      - ./catalog:/workspace/catalog:ro
       - ./dbt/target:/workspace/dbt/target:ro
       - ./warehouse/agent:/workspace/warehouse/agent:ro
       - ./audit:/workspace/audit
@@ -71,6 +77,8 @@ services:
       WAREHOUSE_PATH: /workspace/warehouse/agent/agent.duckdb
       DBT_MANIFEST_PATH: /workspace/dbt/target/manifest.json
       SEMANTIC_MODEL_PATH: /workspace/semantic/metrics.yml
+      GLOSSARY_PATH: /workspace/catalog/glossary.yml
+      RELATIONS_PATH: /workspace/catalog/relations.yml
       MAX_ROWS: "1000"
       QUERY_TIMEOUT_SECONDS: "30"
       AUDIT_LOG_PATH: /workspace/audit/audit.jsonl
@@ -92,6 +100,7 @@ services:
     volumes:
       - ./dbt:/workspace/dbt
       - ./semantic:/workspace/semantic
+      - ./catalog:/workspace/catalog
       - ./agent:/workspace/agent
       - ./warehouse:/workspace/warehouse
       - ./audit:/workspace/audit
@@ -104,6 +113,8 @@ services:
       LAKE_PATH: /workspace/warehouse/lake.duckdb
       DBT_MANIFEST_PATH: /workspace/dbt/target/manifest.json
       SEMANTIC_MODEL_PATH: /workspace/semantic/metrics.yml
+      GLOSSARY_PATH: /workspace/catalog/glossary.yml
+      RELATIONS_PATH: /workspace/catalog/relations.yml
       AUDIT_LOG_PATH: /workspace/audit/audit.jsonl
       COMPOSE_FILE_PATH: /workspace/docker-compose.yml
       AGENT_PRINCIPAL: ${AGENT_PRINCIPAL:-local-user}

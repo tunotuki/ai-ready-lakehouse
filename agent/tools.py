@@ -8,8 +8,8 @@ v2 設計 §5.1 に対応。MCP の `list_tools`（agent/server.py）と、ゲ�
 ツール面は 2 つ:
 
   default  既定。MCP サーバー `agent.server` が公開する。生 SQL は無い
-             list_metrics / get_metric_detail / query_metrics / search_tables / get_table_schema
-             （P4 で find_context を足して 6 個になる）
+             list_metrics / get_metric_detail / query_metrics / search_tables / get_table_schema /
+             find_context（P4。用語 → 定義文脈・指標・関係・リネージ）
   analyst  別エントリ `agent.server_analyst`（ENABLE_RAW_SQL=1 が必須）だけが公開する
              default + execute_sql
 
@@ -49,6 +49,7 @@ MAX_DIMENSIONS = 8
 MAX_SEARCH_CHARS = 200
 MAX_SEARCH_RESULTS = 20
 MAX_SQL_CHARS = 10_000
+MAX_TERM_CHARS = 100
 
 _NAME = r"^[A-Za-z_][A-Za-z0-9_]*$"
 _QUALIFIED_NAME = r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)?$"
@@ -160,6 +161,20 @@ def _specs(metric_names: list[str], table_names: list[str]) -> dict[str, ToolSpe
                 required=["table"],
             ),
         ),
+        "find_context": ToolSpec(
+            "find_context",
+            "用語（日本語可。同義語でもよい）から、その用語の定義文脈・対応する指標・型付き関係・"
+            "元の表/列のリネージを 1 回で返す。「売上」「純売上」「AOV」のような業務用語が"
+            "どの指標を指すか分からないとき、query_metrics の前に使う。"
+            "match=exact なら term.metrics の name を query_metrics に渡す。"
+            "match=partial なら候補から選んで呼び直す。match=none や指標の無い用語は"
+            "「その指標は定義されていません」と回答すること。",
+            _object(
+                {"term": {"type": "string", "minLength": 1, "maxLength": MAX_TERM_CHARS,
+                          "description": "調べる用語（例: 売上、純売上、キャンセル率、revenue）"}},
+                required=["term"],
+            ),
+        ),
         "execute_sql": ToolSpec(
             "execute_sql",
             "【分析者向け・逃げ道】生SQLを実行する。読み取り専用、agent_gold スキーマのみ、"
@@ -184,6 +199,7 @@ DEFAULT_TOOL_NAMES = (
     "query_metrics",
     "search_tables",
     "get_table_schema",
+    "find_context",
 )
 RAW_SQL_TOOL_NAMES = ("execute_sql",)
 # どこかのツール面に存在するツール名の全体（監査の tool_used をそのまま書いてよい名前）

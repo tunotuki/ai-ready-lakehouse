@@ -1,0 +1,45 @@
+# ============================================================================
+# 型付き関係（L4b、v2 設計 §3.1）
+#
+# トリプル (subject, predicate, object) の一覧。述語の語彙は固定（agent/context.py の PREDICATES）。
+# 述語名は metadata-ontology-eval の OpenMetadata 検証（ec:partOf / ec:measures / ec:derivedFrom）と
+# 揃え、将来 Turtle / JSON-LD に機械変換できるようにする（P7）。
+#
+#   述語          主語                 目的語     書く場所
+#   is_a          term:                term:      ここ
+#   part_of       term:                term:      ここ
+#   derived_from  metric: / column:    column:    ここ（重要な指標の元列だけ手書き）
+#   measures      term:                metric:    書かない。glossary.yml の defines から生成する
+#
+# ID の書き方（引用符で囲む。フロー表記 {...} の中では ":" が区切りとして読まれるため）:
+#   term:<id>               glossary.yml の用語
+#   metric:<name>           semantic/metrics.yml の指標
+#   column:<gold表>.<列>    dbt の gold モデルの列（manifest.json に実在すること）
+#   table:<gold表>          表。ここには書かない（表レベルのリネージは manifest.json から自動で出す）
+#
+# derived_from の lint（agent/context.py）:
+#   metric を主語にした derived_from を 1 本でも書いたら、その指標の expr が参照する列と
+#   完全に一致させる（足りない・余計な列はどちらも起動失敗）。filters の列は含めない
+#   （由来ではなく条件。条件は metrics.yml の filters を find_context がそのまま返す）。
+#   書かない指標は「列の由来は未宣言」として返す（一部だけ書くと網羅していると誤解されるため）。
+# ============================================================================
+
+version: 1
+
+triples:
+
+  # ---- 用語の階層 ----------------------------------------------------------
+  - {subject: "term:revenue",         predicate: is_a,    object: "term:sales_metrics"}
+  - {subject: "term:net_revenue",     predicate: is_a,    object: "term:sales_metrics"}
+  - {subject: "term:item_revenue",    predicate: is_a,    object: "term:sales_metrics"}
+  # 純売上高 = 売上高 − 返品額。どちらも純売上高を構成する
+  - {subject: "term:revenue",         predicate: part_of, object: "term:net_revenue"}
+  - {subject: "term:returned_amount", predicate: part_of, object: "term:net_revenue"}
+  - {subject: "term:order_line",      predicate: part_of, object: "term:order"}
+
+  # ---- 指標の元列（手書き。expr と完全一致を lint で検査） -------------------
+  - {subject: "metric:revenue",         predicate: derived_from, object: "column:fct_orders.total_amount_jpy"}
+  - {subject: "metric:net_revenue",     predicate: derived_from, object: "column:fct_orders.total_amount_jpy"}
+  - {subject: "metric:net_revenue",     predicate: derived_from, object: "column:fct_orders.returned_amount_jpy"}
+  - {subject: "metric:returned_amount", predicate: derived_from, object: "column:fct_orders.returned_amount_jpy"}
+  - {subject: "metric:item_revenue",    predicate: derived_from, object: "column:fct_order_items.line_amount_jpy"}
