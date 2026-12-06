@@ -839,7 +839,7 @@ def eval_coverage() -> str:
         problems.append(f"使われていない expect.type: {unused_types}")
 
     # 5. ツール面の網羅: 全ツールが、call のケース・カナリアのスイート・監査のスイートのすべてに出る
-    surface = set(tool_names(SURFACE_ANALYST))
+    surface = set(ALL_TOOL_NAMES) | set(tool_names(SURFACE_ANALYST))
     called = {c["call"]["tool"] for _, c in by_id.values() if "call" in c}
     if surface - called:
         problems.append(f"call のケースが無いツール: {sorted(surface - called)}")
