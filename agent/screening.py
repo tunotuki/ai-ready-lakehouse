@@ -185,8 +185,11 @@ def screen_result(
         key_cache[key] = name
         return name
 
-    if isinstance(result.get("columns"), list):
-        result["columns"] = [column_name(str(c), count=True) for c in result["columns"]]
+    # 対象はクエリ結果の列名（文字列のリスト）だけ。get_table_schema の columns は列のエントリ
+    # （dict）のリストで、カタログの説明文なので対象にしない（文字列化すると構造が壊れる。Issue #19）
+    cols = result.get("columns")
+    if isinstance(cols, list):
+        result["columns"] = [c if isinstance(c, dict) else column_name(str(c), count=True) for c in cols]
 
     rows = result.get("rows")
     if isinstance(rows, list):
