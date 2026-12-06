@@ -6,6 +6,11 @@ duckdb==1.4.1
 # MCP サーバー
 mcp==1.19.0
 
+# mcp 1.19.0 は pydantic の内部関数（_typing_extra.eval_type_backport）に依存する。pydantic 2.14 で
+# 無くなり import mcp が失敗したので（Issue #9）、動作確認済みの版に固定する。
+# mcp を上げるときは、新規ビルドで evals の lint_mcp_stdio_smoke が通ることを確かめてから pydantic も見直す。
+pydantic==2.12.5
+
 # ツール引数の JSON Schema 検証（agent/tools.py）。mcp の依存として入っていた版を明示的に固定
 jsonschema==4.26.0
 

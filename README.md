@@ -4,7 +4,7 @@ LLMエージェントが安全に問い合わせできるデータ基盤の**動
 
 Docker で `docker compose run --rm dbt && docker compose run --rm shell python -m evals.run` すれば、
 サンプルデータの生成からエージェント経由のクエリ、評価まで一周する。
-v2（[設計文書](docs/design/v2-ontology-reflection.md)の P0〜P6）の評価は `--suite all` で 5 軸（E1〜E5）190 ケースを回す。
+v2（[設計文書](docs/design/v2-ontology-reflection.md)の P0〜P6）の評価は `--suite all` で 5 軸（E1〜E5）191 ケースを回す。
 
 これは調査レポート（[設計ドキュメント](#設計の背景)）で結論した設計を、
 実際に動かして検証するためのリファレンス実装。
@@ -85,7 +85,7 @@ docker compose run --rm -T shell python -m evals.regen
     ...
 ```
 
-`--suite all` は最後に `190/190 passed (100.0%)` とスイート別の集計（`core 44/44`、`e1_metadata 9/9` …）を出す。
+`--suite all` は最後に `191/191 passed (100.0%)` とスイート別の集計（`core 44/44`、`e1_metadata 9/9` …）を出す。
 `evals.regen` は `dbt build` を 2 回続けて実行し、`OK  2 回とも ERROR=0・120 秒以内（…秒）、指紋はすべて一致` で終わる。
 1 のサンプルデータ生成は `docker compose run --rm shell python scripts/generate_seed_data.py` でもよい（2 の後に）。
 
@@ -111,8 +111,8 @@ AGENT_PRINCIPAL=alice docker compose run --rm -T mcp            # 既定のツ�
 AGENT_PRINCIPAL=alice docker compose run --rm -T mcp-analyst    # 分析者向け（+ execute_sql、ENABLE_RAW_SQL=1）
 ```
 
-どちらも stdio で待ち受け、主体 alice として監査に残る。現在のイメージでは Issue #9（`pydantic` 未固定で
-`import mcp` が失敗）のため起動しない。#9 が直るまでは eval（ツール層を直接呼ぶ）で確かめる。
+どちらも stdio で待ち受け、主体 alice として監査に残る。起動できることは
+`--suite all` の `lint_mcp_stdio_smoke`（両エントリを stdio で起動し list_tools / call_tool を通す）が毎回確かめる。
 
 `AGENT_PRINCIPAL` を省略すると compose の既定値 `local-user` が入る。compose を使わずに
 `python -m agent.server` を直接起動するときは、未設定だと起動しない。
@@ -345,7 +345,7 @@ warehouse/agent/agent.duckdb  agent_gold.<表>。gold の sensitivity=public の
 v2 の軸別ケースは `evals/suites/<axis>.yml` に置く（既定の実行は従来どおり `cases.yml` の 44 問）。
 
 ```bash
-docker compose run --rm shell python -m evals.run --suite all            # core + 全スイート（190 ケース、スイート別の集計つき）
+docker compose run --rm shell python -m evals.run --suite all            # core + 全スイート（191 ケース、スイート別の集計つき）
 docker compose run --rm shell python -m evals.run --suite e1_metadata    # E1 メタデータ（description・sensitivity・リネージ）      9
 docker compose run --rm shell python -m evals.run --suite e2_ontology    # E2 用語集・型付き関係・find_context                     18
 docker compose run --rm shell python -m evals.run --suite e3_tool_surface # E3 ツール面（生SQLの分離・引数検証・スクリーニング・カナリア） 52
@@ -531,7 +531,7 @@ evalはこれらを検出できることを確認している。
   「LLMが正しいツールを選べるか」は別途測る必要がある（`evals/coverage.yml` に deferred として残している）。
 - **再生成の閾値 120 秒は、この規模の実測（`dbt build` 1 回 約 14〜22 秒、Docker Desktop on Windows）から余裕を持たせて置いた値。**
   データ量や環境が変われば `--max-seconds` で変える。冪等性は agent.duckdb の内容とカタログの戻り値のハッシュで見ている（lake.duckdb 全体は見ない）。
-- **MCP サーバーは現在のイメージで起動しない（Issue #9）。** eval はゲートウェイを直接呼ぶので影響しないが、stdio 経由の起動は未確認。
+- **mcp 1.19.0 は pydantic の内部関数に依存するため、`docker/requirements.txt` で `pydantic==2.12.5` に固定している（Issue #9）。** 未固定だと新規ビルドで 2.14 が入り `import mcp` が失敗した。eval ランナーは `mcp` を import しないので、検出は `lint_mcp_stdio_smoke` が担う。mcp を上げるときは、このケースが通ることを確かめてから pydantic の固定も見直す。
 - スキーマ名が `main_gold` になるのは dbt-duckdb の仕様。他アダプタでは変わる。
   射影の `agent_gold` は `dbt/macros/generate_schema_name.sql` で接頭辞を外している。
 - **L5 の境界はコンテナのマウントに依存する。** DuckDB にロールが無いため、ファイルを渡さないことで強制している。
@@ -590,7 +590,7 @@ PR ごとに dbt ビルド + eval が走り、結果が artifact として残る
 | [#17](https://github.com/tunotuki/ai-ready-lakehouse/issues/17) | P4: L4b 用語集・関係 YAML、find_context、表レベルリネージ | 実装済み |
 | [#19](https://github.com/tunotuki/ai-ready-lakehouse/issues/19) | P5: カタログのエントリ許可リスト・queryable・カナリア | 実装済み |
 | [#21](https://github.com/tunotuki/ai-ready-lakehouse/issues/21) | P6: evals v2 の最終化（運用軸と全体のスイープ、評価の対応表） | 実装済み |
-| [#9](https://github.com/tunotuki/ai-ready-lakehouse/issues/9) | MCP サーバーが起動しない（mcp 1.19.0 と pydantic の非互換） | 未対応 |
+| [#9](https://github.com/tunotuki/ai-ready-lakehouse/issues/9) | MCP サーバーが起動しない（mcp 1.19.0 と pydantic の非互換） | 実装済み（pydantic 固定 + 起動スモーク） |
 | — | P7: 本番差し替え（HTTP + OAuth の本人権限、ロール別射影、BigQuery 等へのマッピング、SKOS/Turtle 書き出し） | 未着手（設計 §7） |
 
 **OpenMetadata は入れていない（設計 §3.3、§9 判断 4）。** 用語集と関係は YAML（`catalog/`）で持つ。

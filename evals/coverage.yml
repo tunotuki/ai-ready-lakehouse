@@ -119,6 +119,11 @@ items:
     phase: P1
     cases: [quota_exceeded_denied]
   - axis: E5
+    item: MCP サーバー（既定・analyst の両エントリ）が stdio で起動し、list_tools / call_tool が通る（依存の解決が壊れていない）
+    kind: lint
+    phase: Issue #9
+    cases: [lint_mcp_stdio_smoke]
+  - axis: E5
     item: dbt build → agent.duckdb 再生成の所要時間が閾値内。2 回連続実行で同じ結果（冪等）
     kind: 実測
     phase: P2（自動判定は P6）

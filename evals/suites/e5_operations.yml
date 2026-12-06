@@ -484,3 +484,13 @@ cases:
       どのケースからも呼ばない、のどれでも失敗する。再生成の実測（python -m evals.regen）はここから参照だけする。
     lint: eval_coverage
     expect: {type: lint}
+
+  # ---- MCP サーバーの起動（Issue #9）-----------------------------------------
+  - id: lint_mcp_stdio_smoke
+    question: "(E5) import mcp が通り、agent.server / agent.server_analyst が stdio で起動して list_tools / call_tool に答える"
+    tags: [e5, lint, startup]
+    note: >
+      eval ランナーはゲートウェイを直接呼ぶので mcp を import しない。依存（pydantic など）の解決が壊れて
+      サーバーが起動しなくても他のケースは通ってしまうため、実際に子プロセスで起動して確かめる。
+    lint: mcp_stdio_smoke
+    expect: {type: lint}
