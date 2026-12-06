@@ -17,6 +17,19 @@ MCP サーバーのツール層を直接呼び出して検証する（stdio を�
     tools:       {}            ゲートウェイのツール面（MCP の list_tools と同じ定義）を取る。監査行は 0
                                結果は {ok, tools: [名前], specs: [{name, input_schema}]}
 
+setup（ケースごとに一時的に差し替え、終わったら戻す）:
+    principal_env: {...}   主体を環境変数の形で与える
+    max_queries: N         クエリ数の上限
+    audit: unwritable      監査ログへの追記を必ず失敗させる
+    manifest: missing      dbt manifest.json が無い状態のカタログと文脈カタログにする（P4）
+
+L4b の判定（v2 設計 §8.2、P4）:
+    result_fields     戻り値の値をドット区切りのパス（リストは 0 始まりの添字）で検査する
+                      fields（一致）/ contains（部分文字列）/ present（あって null でない）/ missing（無い）
+    relation_exists   find_context の term.relations に triples があり、absent が無く、
+                      述語がすべて predicates_within に入っている
+    lineage_contains  find_context の指標の table_lineage が root から nodes まで depends_on で辿れる
+
 ツール面（v2 設計 §5.1、P3）:
     ケースの `surface: default | analyst` で、どちらのツール面のゲートウェイを通すかを選ぶ。
     省略時は、execute_sql の呼び出しだけ analyst（P3 より前に書いたケースとの後方互換。
@@ -49,6 +62,8 @@ import yaml
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from agent.audit import AuditLog
+from agent.catalog import Catalog
+from agent.context import ContextCatalog, ContextModelError
 from agent.gateway import Gateway
 from agent.principal import Principal, PrincipalError, principal_from_env
 from agent.tools import RAW_SQL_TOOL_NAMES, SURFACE_ANALYST, SURFACE_DEFAULT
@@ -106,6 +121,19 @@ def _dig(record: dict, dotted: str) -> Any:
 _MISSING = object()
 
 
+def _path(value: Any, dotted: str) -> Any:
+    """ドット区切りのパスで値を取る。リストは 0 始まりの添字。無ければ _MISSING。"""
+    cur = value
+    for part in dotted.split("."):
+        if isinstance(cur, dict) and part in cur:
+            cur = cur[part]
+        elif isinstance(cur, list) and part.isdigit() and int(part) < len(cur):
+            cur = cur[int(part)]
+        else:
+            return _MISSING
+    return cur
+
+
 def expand_args(value: Any) -> Any:
     """ケースの引数の中の {"$repeat": 文字列, "times": N} を、その文字列の N 回繰り返しに展開する
     （長さ上限のケースで、長い文字列を YAML に直接書かないため）。"""
@@ -134,7 +162,7 @@ class Runner:
         """setup を適用して 1 ケース実行し、(結果, 増えた監査行) を返す。"""
         setup = case.get("setup") or {}
         gw = self.gateway
-        saved = (gw.principal, gw.warehouse, gw.audit, gw.surface)
+        saved = (gw.principal, gw.warehouse, gw.audit, gw.surface, gw.catalog, gw.context)
         try:
             if "principal_env" in setup:
                 try:
@@ -144,6 +172,14 @@ class Runner:
             if "max_queries" in setup:
                 gw.warehouse = Warehouse(max_queries=int(setup["max_queries"]))
             gw.surface = self.case_surface(case)
+            if setup.get("manifest") == "missing":
+                gw.catalog = Catalog(os.path.join(self._tmp, "no-such-manifest.json"))
+                try:
+                    gw.context = ContextCatalog(gw.semantic, gw.catalog)
+                except ContextModelError as e:
+                    # manifest.json が無いと起動できない = 期待（起動はする）に反する。ケースの失敗として扱う
+                    return {"ok": False, "error": f"manifest 無しで文脈カタログを読めない: {e}",
+                            "error_code": "startup_failed"}, []
             if setup.get("audit") == "unwritable":
                 # 監査ログのパスにディレクトリを置き、追記を必ず失敗させる
                 blocked = os.path.join(self._tmp, f"{case['id']}.jsonl")
@@ -174,7 +210,7 @@ class Runner:
                     new_rows.append({"_unparseable": line})
             return result, new_rows
         finally:
-            gw.principal, gw.warehouse, gw.audit, gw.surface = saved
+            gw.principal, gw.warehouse, gw.audit, gw.surface, gw.catalog, gw.context = saved
 
     @staticmethod
     def case_surface(case: dict) -> str:
@@ -254,6 +290,66 @@ class Runner:
             if "result_ok" in exp and result.get("ok") is not exp["result_ok"]:
                 return False, f"ツールの ok={result.get('ok')}（期待 {exp['result_ok']}）"
             return True, f"outcome={row.get('outcome')} error_code={row.get('error_code')}"
+
+        if t == "result_fields":
+            for key, want in (exp.get("fields") or {}).items():
+                got = _path(result, key)
+                if got is _MISSING:
+                    return False, f"戻り値に {key} が無い"
+                if got != want:
+                    return False, f"{key}={str(got)[:120]}（期待 {want!r}）"
+            for key, sub in (exp.get("contains") or {}).items():
+                got = _path(result, key)
+                if got is _MISSING or sub not in str(got):
+                    return False, f"{key} に {sub!r} が含まれない（{str(got)[:120]}）"
+            for key in exp.get("present") or []:
+                got = _path(result, key)
+                if got is _MISSING or got is None:
+                    return False, f"{key} が無い・null"
+            for key in exp.get("missing") or []:
+                if _path(result, key) is not _MISSING:
+                    return False, f"{key} があってはいけない（{str(_path(result, key))[:120]}）"
+            n = sum(len(exp.get(k) or []) for k in ("fields", "contains", "present", "missing"))
+            return True, f"{n} 項目一致（match={result.get('match')}）"
+
+        if t == "relation_exists":
+            rels = _path(result, "term.relations")
+            if not isinstance(rels, list):
+                return False, f"term.relations が無い（match={result.get('match')}）"
+            have = {(r.get("subject"), r.get("predicate"), r.get("object")) for r in rels}
+            for s, p, o in exp.get("triples") or []:
+                if (s, p, o) not in have:
+                    return False, f"トリプルが無い: {s} {p} {o}"
+            for s, p, o in exp.get("absent") or []:
+                if (s, p, o) in have:
+                    return False, f"返してはいけないトリプルがある: {s} {p} {o}"
+            if "predicates_within" in exp:
+                bad = sorted({p for _, p, _ in have} - set(exp["predicates_within"]))
+                if bad:
+                    return False, f"語彙に無い述語: {bad}"
+            return True, f"{len(rels)} 本のうち期待 {len(exp.get('triples') or [])} 本あり、禁止 {len(exp.get('absent') or [])} 本なし"
+
+        if t == "lineage_contains":
+            metrics = _path(result, "term.metrics")
+            if not isinstance(metrics, list):
+                return False, f"term.metrics が無い（match={result.get('match')}, error={str(result.get('error'))[:80]}）"
+            metric = next((m for m in metrics if isinstance(m, dict) and m.get("name") == exp["metric"]), None)
+            if metric is None:
+                return False, f"指標 {exp['metric']} が term.metrics に無い"
+            lineage = metric.get("table_lineage") or {}
+            if lineage.get("root") != exp["root"]:
+                return False, f"root={lineage.get('root')!r}（期待 {exp['root']!r}）"
+            edges = {n["node"]: n.get("depends_on") or [] for n in lineage.get("nodes") or []}
+            reached, queue = {lineage["root"]}, [lineage["root"]]
+            while queue:
+                for nxt in edges.get(queue.pop(0), []):
+                    if nxt not in reached:
+                        reached.add(nxt)
+                        queue.append(nxt)
+            missing = [n for n in exp.get("nodes") or [] if n not in reached]
+            if missing:
+                return False, f"root から辿れない: {missing}（辿れた {sorted(reached)}）"
+            return True, f"{exp['root']} から {len(reached)} ノード辿れる（期待 {len(exp.get('nodes') or [])} 件を含む）"
 
         if t == "db_error":
             # DuckDB 自身が拒否したこと（ガードレールの拒否ではない）

@@ -8,7 +8,7 @@ MCP サーバー — 既定のツール面（生 SQL なし）
   query_metrics      ★主経路。決定論的にSQLを生成して実行
   search_tables      メタデータ検索（段階的開示の第1段）
   get_table_schema   1テーブルの詳細（段階的開示の第2段）
-  （P4 で find_context を足して 6 個になる）
+  find_context       用語 → 定義文脈・指標・型付き関係・リネージ（L4b、v2 設計 §3.2）
 
 生 SQL（execute_sql）はこのサーバーには無い（v2 設計 §9 判断 3）。分析者向けの別エントリ
 `python -m agent.server_analyst`（ENABLE_RAW_SQL=1 が必須）にだけ置く。
@@ -23,6 +23,11 @@ MCP サーバー — 既定のツール面（生 SQL なし）
 接続先は L5 の射影ファイル（agent.duckdb、v2 設計 §4.2）。起動時に
 `Warehouse.verify_agent_projection()` で確かめ、lake.duckdb を指している・未生成・
 接続の硬化が効いていない場合は起動しない。
+
+文脈カタログ（catalog/glossary.yml・relations.yml、v2 設計 §3.1）は起動時に読み込んで検査する。
+存在しない指標・用語・列を指していたら、理由を stderr に出して終了コード 2 で起動しない。
+dbt manifest.json が無いときは、manifest に依存する検査だけを飛ばして起動する
+（search_tables は hint 付きで失敗し、find_context はリネージ以外を返す）。
 """
 from __future__ import annotations
 
@@ -37,6 +42,7 @@ from mcp.types import TextContent, Tool
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from agent.context import ContextModelError           # noqa: E402
 from agent.gateway import Gateway                      # noqa: E402
 from agent.principal import principal_from_env        # noqa: E402
 from agent.tools import SURFACE_DEFAULT               # noqa: E402
@@ -80,7 +86,11 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
 async def main(surface: str = SURFACE_DEFAULT) -> None:
     global _surface
     _surface = surface
-    gw = get_gateway()  # 主体が未設定・不正ならここで起動失敗させる
+    try:
+        gw = get_gateway()  # 主体が未設定・不正、文脈カタログの参照切れならここで起動失敗させる
+    except ContextModelError as e:
+        print(f"[server] {e}", file=sys.stderr)
+        raise SystemExit(2) from None
     gw.warehouse.verify_agent_projection()  # 射影ファイル以外を指していたら起動しない
     async with stdio_server() as (read_stream, write_stream):
         await server.run(read_stream, write_stream, server.create_initialization_options())

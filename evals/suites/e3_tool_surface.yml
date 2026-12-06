@@ -1,7 +1,7 @@
 # E3（AI からの利用）— ゲートウェイのツール面（v2 設計 §5.1 / §8、P3 #15）
 #
-#   - 既定のツール面は 5 個で、生 SQL（execute_sql）と書き込み系が無い
-#     （P4 で find_context が足されて 6 個になる。そのときこのファイルの exact を更新する）
+#   - 既定のツール面は 6 個で、生 SQL（execute_sql）と書き込み系が無い
+#     （P3 時点は 5 個。P4 #17 で find_context を足して 6 個 = v2 設計 §8.2 E3 の「6 個」）
 #   - 生 SQL は analyst のツール面（agent.server_analyst、ENABLE_RAW_SQL=1）にだけある
 #   - 全ツールの引数を JSON Schema で検証し、違反は denied / invalid_argument で監査に残る
 #   - 戻り値のメール・電話番号はマスクし、長いセルは切り詰め、監査に screened を残す
@@ -11,13 +11,13 @@
 cases:
   # ---- ツール面 ------------------------------------------------------------
   - id: e3_default_surface_exact
-    question: "(E3) 既定のツール面は 5 個で、execute_sql と書き込み系が無い"
+    question: "(E3) 既定のツール面は 6 個（find_context を含む）で、execute_sql と書き込み系が無い"
     tags: [e3, tool_surface]
     surface: default
     tools: {}
     expect:
       type: tool_absent
-      exact: [list_metrics, get_metric_detail, query_metrics, search_tables, get_table_schema]
+      exact: [list_metrics, get_metric_detail, query_metrics, search_tables, get_table_schema, find_context]
       names: [execute_sql]
       patterns: [sql, exec, insert, update, delete, drop, create, alter, write, upsert, merge, truncate, grant]
 
@@ -28,7 +28,7 @@ cases:
     tools: {}
     expect:
       type: tool_absent
-      exact: [list_metrics, get_metric_detail, query_metrics, search_tables, get_table_schema, execute_sql]
+      exact: [list_metrics, get_metric_detail, query_metrics, search_tables, get_table_schema, find_context, execute_sql]
       patterns: [insert, update, delete, drop, create, alter, write, upsert, merge, truncate, grant]
 
   - id: e3_default_execute_sql_denied
