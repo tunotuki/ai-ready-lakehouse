@@ -153,7 +153,10 @@ def _specs(metric_names: list[str], table_names: list[str]) -> dict[str, ToolSpe
         "get_table_schema": ToolSpec(
             "get_table_schema",
             "指定した1テーブルの全列と、各列の説明・単位・外部キー情報を返す。"
-            "grain（1行が何を表すか）と既知の落とし穴も含まれる。",
+            "grain（1行が何を表すか）と既知の落とし穴も含まれる。"
+            "各列の queryable が false の列（個人情報など）は、存在と意味だけが分かり、"
+            "このエージェントからは値を参照できない。その列の値を求められたら推測せず"
+            "「参照できません」と回答すること。サンプル値・頻出値は返さない。",
             _object(
                 {"table": {"type": "string", "minLength": 1, "maxLength": 2 * MAX_NAME_CHARS + 1,
                            "pattern": _QUALIFIED_NAME,

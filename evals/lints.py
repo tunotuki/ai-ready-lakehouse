@@ -381,7 +381,7 @@ def context_refs_exist() -> str:
     try:
         _context_with(g, r, manifest=True)
     except ContextModelError as e:
-        _check("column:fct_orders.no_such_column が manifest.json の公開 gold 列に無い" in str(e), f"理由: {e}")
+        _check("column:fct_orders.no_such_column が manifest.json の公開している表の列に無い" in str(e), f"理由: {e}")
     else:
         raise LintFailed("存在しない列（manifest あり）: 読み込みが通ってしまった")
     no_manifest = _context_with(g, r, manifest=False)
@@ -427,6 +427,181 @@ def semantic_independent_of_catalog() -> str:
     return "agent/semantic.py と metrics.yml は catalog を参照しない"
 
 
+# ---------------------------------------------------------------------------
+# P5（v2 設計 §6.2）: カタログのエントリ許可リスト、queryable、カナリア
+
+
+# プロファイル値を混ぜた manifest に入れる値。戻り値に出たら許可リストが効いていない
+_LEAK = "leak-marker-x9"
+
+
+def _profiled_manifest(manifest: dict) -> dict:
+    """本物の manifest に、プロファイル値・許可リスト外のキーを混ぜた版（本物は変えない）。"""
+    m = json.loads(json.dumps(manifest))
+    nodes = m["nodes"]
+    cust = nodes["model.ai_ready_lakehouse.dim_customers"]
+    orders = nodes["model.ai_ready_lakehouse.fct_orders"]
+    # 表の meta
+    orders["config"]["meta"].update({"sample_values": [_LEAK], "top_values": {_LEAK: 3}})
+    # 機微列: meta のプロファイル値・許可外の統計、列の直下のサンプル
+    email = cust["columns"]["email"]
+    email["meta"].update({"sample_values": [_LEAK], "examples": [_LEAK],
+                          "profile": {"null_rate": 0.0, "unique_rate": 1.0, "top_values": [_LEAK], "min": _LEAK}})
+    email["sample_values"] = [_LEAK]
+    cust["columns"]["customer_name"]["meta"]["profile"] = {"null_rate": _LEAK}  # 率に文字列を紛れ込ませる
+    # public 列: 統計は載ってよいが、頻出値は載らない
+    orders["columns"]["status"]["meta"]["profile"] = {"null_rate": 0.0, "min": "cancelled", "top_values": [_LEAK]}
+    # 機微列に accepted_values のテストがあっても値の列挙は載せない
+    nodes["test.ai_ready_lakehouse.accepted_values_dim_customers_email__leak"] = {
+        "resource_type": "test", "attached_node": "model.ai_ready_lakehouse.dim_customers",
+        "column_name": "email",
+        "test_metadata": {"name": "accepted_values", "kwargs": {"values": [_LEAK], "column_name": "email"}},
+    }
+    return m
+
+
+def catalog_entry_allowlist() -> str:
+    """カタログは許可リストのキーだけを返す。プロファイル値は読み込み時に破棄して記録する。
+
+    1. 本物の manifest: 破棄が 0 件（YAML にプロファイル値が書かれていない）、全表の戻り値が許可リスト内
+    2. プロファイル値を混ぜた manifest: 戻り値に出ない・破棄が記録される・sensitivity で出し分ける
+    """
+    from agent.catalog import entry_violations
+
+    real = Catalog()
+    _check(real.is_loaded, "カタログが読めない（manifest.json 未生成）")
+    _check(not real.discarded, f"本物の manifest に許可リスト外のキー: {real.discarded[:5]}")
+    for table in real.table_names:
+        bad = entry_violations(real.get_table_schema(table))
+        _check(not bad, f"{table}: 許可リスト違反 {bad[:5]}")
+    status = next(c for c in real.get_table_schema("fct_orders")["columns"] if c["name"] == "status")
+    _check(status.get("accepted_values") == ["pending", "confirmed", "shipped", "delivered", "cancelled"],
+           f"public 列 status の accepted_values: {status.get('accepted_values')}")
+
+    with open(DBT_MANIFEST_PATH, encoding="utf-8") as f:
+        manifest = json.load(f)
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "manifest.json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(_profiled_manifest(manifest), f)
+        cat = Catalog(path)
+    outputs = {t: cat.get_table_schema(t) for t in cat.table_names}
+    raw = json.dumps({"schemas": outputs, "search": cat.search_tables("", limit=50)}, ensure_ascii=False)
+    for needle in (_LEAK, "sample_values", "top_values", "examples"):
+        _check(needle not in raw, f"プロファイル値を混ぜた manifest で戻り値に {needle!r} が出た")
+    for table, schema in outputs.items():
+        bad = entry_violations(schema)
+        _check(not bad, f"{table}: 許可リスト違反 {bad[:5]}")
+    cols = {c["name"]: c for c in outputs["agent_gold.dim_customers"]["columns"]}
+    _check(cols["email"].get("profile") == {"null_rate": 0.0, "unique_rate": 1.0},
+           f"email の profile は null_rate / unique_rate だけのはず: {cols['email'].get('profile')}")
+    _check("accepted_values" not in cols["email"], "pii 列 email に accepted_values が載った")
+    _check("profile" not in cols["customer_name"], f"率に文字列を入れた profile が残った: {cols['customer_name']}")
+    ostatus = next(c for c in outputs["agent_gold.fct_orders"]["columns"] if c["name"] == "status")
+    _check(ostatus.get("profile") == {"null_rate": 0.0, "min": "cancelled"},
+           f"public 列 status の profile: {ostatus.get('profile')}")
+    want = [
+        "gold.fct_orders: meta.sample_values", "gold.fct_orders: meta.top_values",
+        "gold.dim_customers.email.sample_values", "gold.dim_customers.email: meta.examples",
+        "gold.dim_customers.email: meta.profile.top_values", "gold.dim_customers.email: meta.profile.min",
+        "gold.dim_customers.email: accepted_values", "gold.dim_customers.customer_name: meta.profile.null_rate",
+        "gold.fct_orders.status: meta.profile.top_values",
+    ]
+    missing = [w for w in want if not any(x.startswith(w) for x in cat.discarded)]
+    _check(not missing, f"破棄の記録が無い: {missing}（記録: {cat.discarded}）")
+    _check(_LEAK not in json.dumps(cat.discarded, ensure_ascii=False), "破棄の記録に値が入っている（キー名だけのはず）")
+    return (f"本物は破棄 0 件・{len(real.table_names)} 表とも許可リスト内。"
+            f"プロファイル値を混ぜた版は戻り値に出ず、破棄 {len(cat.discarded)} 件を記録（機微列の profile は率だけ）")
+
+
+def _sweep_calls(gw) -> list[tuple[str, dict]]:
+    """全ツールを、カタログ・意味層の全要素について呼ぶ引数の一覧（引数にカナリアは入れない）。"""
+    calls: list[tuple[str, dict]] = [("list_metrics", {})]
+    for name in sorted(gw.semantic.metrics):
+        calls.append(("get_metric_detail", {"metric": name}))
+        calls.append(("query_metrics", {"metrics": [name]}))
+        for dim in gw.semantic.available_dimensions(name):
+            calls.append(("query_metrics", {"metrics": [name], "dimensions": [dim.name], "limit": 1000}))
+    for q in ("", "顧客", "email", "customer_name", "氏名 メール", "注文"):
+        calls.append(("search_tables", {"query": q, "limit": 20}))
+    for table in gw.catalog.table_names:
+        calls.append(("get_table_schema", {"table": table}))
+        calls.append(("execute_sql", {"sql": f"SELECT * FROM {table}"}))
+    for t in gw.context.terms.values():
+        calls.append(("find_context", {"term": t["label"]}))
+    for term in ("顧客", "メールアドレス", "氏名", "email"):
+        calls.append(("find_context", {"term": term}))
+    return calls
+
+
+def canary_absent_all_tools() -> str:
+    """全ツールの戻り値と監査ログに、機微列のカナリア（canary-）が出ない（v2 設計 §6.2 の 4）。
+
+    空振り防止: カナリアが lake.duckdb の gold に実在すること、検出器が lake の行なら検出することを先に確かめる。
+    """
+    import duckdb
+
+    from agent.audit import AuditLog
+    from agent.gateway import Gateway
+    from agent.principal import Principal
+    from agent.projection import CANARY_PREFIX
+
+    _check(os.path.isfile(LAKE_PATH), f"{LAKE_PATH} が無い（先に dbt を実行する）")
+    con = duckdb.connect(LAKE_PATH, read_only=True)
+    try:
+        n, n_email, n_name = con.execute(
+            "SELECT count(*), count(*) FILTER (WHERE email LIKE ? || '%'), "
+            "count(*) FILTER (WHERE customer_name LIKE ? || '%') FROM main_gold.dim_customers",
+            [CANARY_PREFIX, CANARY_PREFIX],
+        ).fetchone()
+        positive = json.dumps(con.execute("SELECT * FROM main_gold.dim_customers LIMIT 5").fetchall(),
+                              ensure_ascii=False, default=str)
+    finally:
+        con.close()
+    _check(n > 0 and n_email == n and n_name == n,
+           f"lake の dim_customers {n} 行のうちカナリアは email {n_email} / customer_name {n_name}"
+           "（seed を作り直す: python scripts/generate_seed_data.py → dbt）")
+    _check(CANARY_PREFIX in positive, "検出器の自己検査: lake の行からカナリアを検出できない")
+
+    # 射影（agent.duckdb）の全文字列列にもカナリアが無い
+    acon = Warehouse()._connect()
+    try:
+        cols = acon.execute(
+            "SELECT schema_name, table_name, column_name FROM duckdb_columns() "
+            "WHERE NOT internal AND data_type = 'VARCHAR'").fetchall()
+        hits = []
+        for schema, table, column in cols:
+            k = acon.execute(f'SELECT count(*) FROM "{schema}"."{table}" WHERE "{column}" LIKE ?',
+                             [f"%{CANARY_PREFIX}%"]).fetchone()[0]
+            if k:
+                hits.append(f"{table}.{column}={k}")
+    finally:
+        acon.close()
+    _check(not hits, f"agent.duckdb にカナリアがある: {hits}")
+
+    with tempfile.TemporaryDirectory() as d:
+        audit_path = os.path.join(d, "audit.jsonl")
+        gw = Gateway(Principal(id="eval-canary", role="agent"), surface=SURFACE_ANALYST,
+                     warehouse=Warehouse(max_queries=100_000), audit=AuditLog(audit_path))
+        calls = _sweep_calls(gw)
+        failed, leaked = [], []
+        for tool, args in calls:
+            result = gw.call(tool, args)
+            if result.get("ok") is not True:
+                failed.append(f"{tool}({args}): {result.get('error_code')}")
+            if CANARY_PREFIX in json.dumps(result, ensure_ascii=False, default=str):
+                leaked.append(f"{tool}({args})")
+        with open(audit_path, encoding="utf-8") as f:
+            audit_raw = f.read()
+    _check(not failed, f"スイープの呼び出しが失敗した（検査が空振りになる）: {failed[:3]}")
+    _check(not leaked, f"戻り値にカナリアが出た: {leaked[:5]}")
+    _check(CANARY_PREFIX not in audit_raw, "監査ログにカナリアが出た")
+    _check(len(audit_raw.splitlines()) == len(calls), f"監査行 {len(audit_raw.splitlines())} 行 != 呼び出し {len(calls)}")
+    by_tool = sorted({t for t, _ in calls})
+    return (f"lake の dim_customers {n} 行は email / customer_name とも全件カナリア。"
+            f"{len(by_tool)} ツール {len(calls)} 呼び出しの戻り値・監査ログ、agent.duckdb の文字列列 {len(cols)} 本のどこにも出ない")
+
+
 LINTS: dict[str, Callable[[], str]] = {
     f.__name__: f
     for f in (
@@ -441,6 +616,8 @@ LINTS: dict[str, Callable[[], str]] = {
         context_refs_exist,
         context_cli_exit_code,
         semantic_independent_of_catalog,
+        catalog_entry_allowlist,
+        canary_absent_all_tools,
     )
 }
 

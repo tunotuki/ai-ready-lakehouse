@@ -23,7 +23,8 @@ agent/semantic.py はこのモジュールを import しない（eval の lint �
     - definition に計算式を書かない（sum( / count( / select などを拒否）
     - metric を主語にした derived_from は、その指標の expr が参照する列と完全一致
   manifest に依存する検査（manifest.json があるときだけ。無ければ飛ばして起動はする）
-    - column: の参照先が、エージェントに公開している gold の列に実在する
+    - column: の参照先が、エージェントに公開している表（射影がある gold の表）の列に実在する
+      （機微列も含む。列が選べるかは find_context の戻り値の queryable で返す）
     - 指標の source の表が manifest にあり、リネージを辿れる
 
 find_context の戻り値（v2 設計 §3.2。PR #17 の本文に決定事項として記録）:
@@ -33,8 +34,9 @@ find_context の戻り値（v2 設計 §3.2。PR #17 の本文に決定事項と
   リネージは 2 つのキーに分ける:
     table_lineage   manifest の depends_on から自動で出す表レベル（網羅的）
     column_lineage  relations.yml の derived_from（手書き。宣言した指標だけ。declared で区別）
-  列は名前と sensitivity のラベルだけを返す（値・サンプルは返さない）。
-  機微列の queryable やエントリの許可リストは P5。
+  列は名前・sensitivity・queryable だけを返す（値・サンプル・値の列挙は返さない。P5 の許可リスト
+  COLUMN_LINEAGE_KEYS で固定）。queryable=false の列は、由来として存在は示すが
+  このエージェントからは参照できない（v2 設計 §6.2 の 3）。
 
 CI 用の lint として単体でも実行できる（MCP サーバーを起動せずに同じ検査をする）:
     docker compose run --rm shell python -m agent.context    # 0 = OK / 2 = 検査失敗
@@ -83,6 +85,9 @@ _FORMULA_RE = re.compile(r"\b(sum|count|avg|min|max|nullif|case)\s*\(|\bselect\b
 MAX_CANDIDATES = 5
 MAX_RELATIONS = 50
 MAX_LINEAGE_NODES = 50
+
+# find_context の column_lineage.columns の 1 件が持ってよいキー（P5 の許可リスト）
+COLUMN_LINEAGE_KEYS = frozenset({"id", "table", "column", "sensitivity", "queryable"})
 
 TABLE_LINEAGE_SOURCE = "dbt manifest.json の depends_on（自動・表レベル。上流を網羅）"
 COLUMN_LINEAGE_SOURCE = "catalog/relations.yml の derived_from（手書き。宣言した指標だけ）"
@@ -339,7 +344,7 @@ class ContextCatalog:
                 if id_kind(ref) == "column":
                     table, column = _local(ref).split(".", 1)
                     if self.catalog.column(table, column) is None:
-                        problems.append(f"relations.yml: {ref} が manifest.json の公開 gold 列に無い")
+                        problems.append(f"relations.yml: {ref} が manifest.json の公開している表の列に無い")
         for name, metric in self.semantic.metrics.items():
             table = self.semantic.sources[metric.source].table
             if self.catalog.table_lineage(table, max_nodes=1) is None:
@@ -421,7 +426,8 @@ class ContextCatalog:
             tname, cname = _local(ref).split(".", 1)
             col = self.catalog.column(tname, cname) if self.catalog.is_loaded else None
             columns.append({"id": ref, "table": tname, "column": cname,
-                            "sensitivity": col["sensitivity"] if col else None})
+                            "sensitivity": col["sensitivity"] if col else None,
+                            "queryable": col["queryable"] if col else None})
         lineage = self.catalog.table_lineage(table, max_nodes=MAX_LINEAGE_NODES) if self.catalog.is_loaded else None
         return {
             "name": m.name,
