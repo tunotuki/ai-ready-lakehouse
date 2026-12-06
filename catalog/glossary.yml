@@ -1,0 +1,140 @@
+# ============================================================================
+# 用語集（L4b、v2 設計 §3.1）
+#
+# 用語のノードだけを置く: ラベル・同義語・文脈の文章・その用語が指す指標。
+# 用語どうしの階層（is_a / part_of）は relations.yml に書く（ここには書かない）。
+#
+#   id         term:<英小文字・数字・_>。一意
+#   label      代表のラベル（日本語）
+#   synonyms   同義語。find_context は label / synonyms / id / 指す指標名で引く
+#              （NFKC + 小文字化 + 空白除去で正規化して比較）。正規化後の値が
+#              2 つの用語にまたがってはいけない（曖昧な語は用語集で解消する）
+#   definition 文脈の文章（いつ・どの指標を使うか）。計算式は書かない。
+#              計算に関わるもの（expr / filters / 単位）は semantic/metrics.yml だけが持つ
+#   defines    この用語が指す指標（metric:<metrics.yml の name>）。0 個でもよい
+#              （意味層に指標が無い用語 = 「定義されていない」と答えるべき用語）。
+#              用語 → 指標の関係はここにだけ書く。relations.yml の measures はここから生成する
+#   related    混同しやすい・関連する用語（term:）。階層ではない
+#
+# ID は "term:..." のように引用符で囲む（YAML のフロー表記 [...] / {...} の中では
+# 引用符が無いと ":" が区切りとして読まれるため）。
+#
+# 読み込み時に agent/context.py が実在検査をする。存在しない指標・用語を指すと起動しない。
+# ============================================================================
+
+version: 1
+
+terms:
+
+  - id: "term:revenue"
+    label: 売上高
+    synonyms: [売上, 売り上げ, 総売上, 月次売上, 売上金額]
+    definition: >
+      経理部の月次売上と一致する売上。キャンセル注文を除き、返品は控除しない。
+      「売上」とだけ言われたらこれ。返品を差し引いた数字（IR・決算説明）が要るときは純売上高、
+      商品カテゴリ別・商品別の売上は商品別売上高を使う。
+    defines: ["metric:revenue"]
+    related: ["term:net_revenue", "term:item_revenue"]
+
+  - id: "term:net_revenue"
+    label: 純売上高
+    synonyms: [純売上, 返品控除後売上, ネット売上]
+    definition: >
+      売上高から返品額を差し引いた売上。IR 資料・決算説明で使う。
+      経理部の月次売上（売上高）とは一致しないので、どちらの数字かを回答に明記する。
+    defines: ["metric:net_revenue"]
+    related: ["term:revenue", "term:returned_amount"]
+
+  - id: "term:item_revenue"
+    label: 商品別売上高
+    synonyms: [商品売上, 明細売上, カテゴリ別売上]
+    definition: >
+      注文明細ベースの売上。値引きと送料を含まないので、注文ベースの売上高とは一致しない。
+      商品カテゴリ別・商品別の分析にだけ使う。
+    defines: ["metric:item_revenue"]
+    related: ["term:revenue"]
+
+  - id: "term:sales_metrics"
+    label: 売上系指標（総称）
+    synonyms: [売上系指標]
+    definition: >
+      売上高・純売上高・商品別売上高をまとめて指す総称。これ自体は指標ではない。
+      質問がどの売上かを特定できないときは、3 つの違いを示して確認する。
+    defines: []
+
+  - id: "term:returned_amount"
+    label: 返品額
+    synonyms: [返品金額, 返金額]
+    definition: >
+      返品された金額の合計。純売上高を出すときに売上高から差し引かれる。
+    defines: ["metric:returned_amount"]
+    related: ["term:net_revenue"]
+
+  - id: "term:order"
+    label: 注文
+    synonyms: [オーダー, 受注]
+    definition: >
+      顧客の 1 回の購入。fct_orders の 1 行。キャンセル済みの注文も含むので、
+      件数を数えるときは注文件数（キャンセル除く）かキャンセル件数を使う。
+    defines: []
+
+  - id: "term:order_line"
+    label: 注文明細
+    synonyms: [明細, 注文行]
+    definition: >
+      1 注文の中の 1 商品。fct_order_items の 1 行。明細の数は注文件数ではない。
+    defines: []
+
+  - id: "term:order_count"
+    label: 注文件数
+    synonyms: [注文数, オーダー数, 受注件数]
+    definition: >
+      キャンセルを除く注文の件数。1 注文 = 1 件で、明細の数ではない。
+    defines: ["metric:order_count"]
+    related: ["term:cancelled_order_count"]
+
+  - id: "term:cancelled_order_count"
+    label: キャンセル件数
+    synonyms: [キャンセル数, 取消件数]
+    definition: キャンセルされた注文の件数。
+    defines: ["metric:cancelled_order_count"]
+    related: ["term:cancellation_rate"]
+
+  - id: "term:cancellation_rate"
+    label: キャンセル率
+    synonyms: [取消率]
+    definition: >
+      全注文（キャンセルを含む）に占めるキャンセルの割合（%）。
+    defines: ["metric:cancellation_rate"]
+    related: ["term:cancelled_order_count"]
+
+  - id: "term:average_order_value"
+    label: 平均注文単価
+    synonyms: [AOV, 注文単価, 平均単価]
+    definition: >
+      キャンセルを除く注文 1 件あたりの平均金額（税込・送料込）。
+    defines: ["metric:average_order_value"]
+
+  - id: "term:unique_customer_count"
+    label: 購入顧客数
+    synonyms: [購入者数, ユニーク顧客数]
+    definition: >
+      キャンセルを除く注文を行った顧客のユニーク数。退会済みでも購入実績があれば含む。
+      アクティブ顧客数とは別物。
+    defines: ["metric:unique_customer_count"]
+    related: ["term:active_customer_count"]
+
+  - id: "term:active_customer_count"
+    label: アクティブ顧客数
+    synonyms: [アクティブユーザー数]
+    definition: >
+      意味層に指標が定義されていない用語。購入顧客数で代用せず、
+      「その指標は定義されていません」と回答する。
+    defines: []
+    related: ["term:unique_customer_count"]
+
+  - id: "term:item_quantity"
+    label: 販売個数
+    synonyms: [販売数量, 販売数]
+    definition: 販売された商品の合計個数（キャンセル除く）。
+    defines: ["metric:item_quantity"]

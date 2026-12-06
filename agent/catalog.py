@@ -18,6 +18,12 @@ L5（v2 設計 §4.2）:
   各列には sensitivity（public / restricted / pii。未指定は restricted）を付け、
   表の contains_pii は列から導出する（YAML に手書きしない）。
   機微列の「見えるが読めない」の表現（queryable）は P5。
+
+表レベルのリネージ（v2 設計 §3.1、P4）:
+  manifest の depends_on から、agent_gold の表を起点に上流（gold → silver → bronze → seed）を辿る。
+  ノードは「層.名前」で表す（agent_gold.fct_orders / gold.fct_orders / silver.silver_orders /
+  bronze.bronze_orders / seed.raw_orders）。列レベルは manifest からは出ない（手書きの
+  derived_from は agent/context.py が別のキーで返す）。
 """
 from __future__ import annotations
 
@@ -46,16 +52,23 @@ class Catalog:
     def __init__(self, manifest_path: str = DBT_MANIFEST_PATH):
         self.manifest_path = manifest_path
         self._models: dict[str, dict[str, Any]] = {}
+        # リネージ: unique_id -> {"node": 表示名, "layer": 層, "depends_on": [unique_id]}
+        self._graph: dict[str, dict[str, Any]] = {}
+        # agent_gold.<表> -> 射影モデルの unique_id
+        self._agent_nodes: dict[str, str] = {}
         self.load()
 
     def load(self) -> None:
         if not os.path.exists(self.manifest_path):
             self._models = {}
+            self._graph = {}
+            self._agent_nodes = {}
             return
 
         with open(self.manifest_path, encoding="utf-8") as f:
             manifest = json.load(f)
 
+        self._load_graph(manifest)
         nodes = [n for n in manifest.get("nodes", {}).values() if n.get("resource_type") == "model"]
         # 射影が存在する表（agent_gold の alias）
         projected = {
@@ -176,6 +189,69 @@ class Catalog:
                 for c in m["columns"].values()
             ],
         }
+
+    # -- 表レベルのリネージ（manifest の depends_on） --------------------------
+
+    def _load_graph(self, manifest: dict[str, Any]) -> None:
+        graph: dict[str, dict[str, Any]] = {}
+        agent_nodes: dict[str, str] = {}
+        entries = list((manifest.get("nodes") or {}).items()) + list((manifest.get("sources") or {}).items())
+        for uid, node in entries:
+            rtype = node.get("resource_type")
+            if rtype not in ("model", "seed", "source"):
+                continue  # テスト・スナップショット等はリネージに載せない
+            name = node.get("name") or uid
+            schema = node.get("schema") or ""
+            if rtype == "model" and schema == AGENT_SCHEMA:
+                layer, label = AGENT_SCHEMA, node.get("alias") or name
+                agent_nodes[agent_table(label)] = uid
+            elif rtype == "model":
+                layer, label = (schema.split("_")[-1] if schema else "model"), name
+            else:
+                layer, label = rtype, name
+            deps = [d for d in ((node.get("depends_on") or {}).get("nodes") or [])]
+            graph[uid] = {"node": f"{layer}.{label}", "layer": layer, "depends_on": deps}
+        self._graph = graph
+        self._agent_nodes = agent_nodes
+
+    def table_lineage(self, table: str, max_nodes: int = 50) -> dict[str, Any] | None:
+        """agent_gold の表から上流を辿った表レベルのリネージ。表が manifest に無ければ None。
+
+        nodes は起点から幅優先の順。各ノードの depends_on は直接の上流（表示名）。
+        """
+        root = self._agent_nodes.get(table if "." in table else agent_table(table))
+        if root is None:
+            return None
+        order: list[str] = []
+        seen = {root}
+        queue = [root]
+        truncated = False
+        while queue:
+            uid = queue.pop(0)
+            if len(order) >= max_nodes:
+                truncated = True
+                break
+            order.append(uid)
+            for dep in self._graph.get(uid, {}).get("depends_on", []):
+                if dep in self._graph and dep not in seen:
+                    seen.add(dep)
+                    queue.append(dep)
+        nodes = [
+            {
+                "node": self._graph[uid]["node"],
+                "layer": self._graph[uid]["layer"],
+                "depends_on": [self._graph[d]["node"] for d in self._graph[uid]["depends_on"] if d in self._graph],
+            }
+            for uid in order
+        ]
+        return {"root": self._graph[root]["node"], "nodes": nodes, "truncated": truncated}
+
+    def column(self, table: str, column: str) -> dict[str, Any] | None:
+        """エージェントに公開している gold の表の列（name / type / sensitivity）。無ければ None。"""
+        m = self._models.get(table.split(".")[-1])
+        if m is None:
+            return None
+        return m["columns"].get(column)
 
     @property
     def is_loaded(self) -> bool:
