@@ -37,7 +37,7 @@ _FORBIDDEN_NODES = (
 )
 
 # アクセス禁止のスキーマ／テーブル
-# dbt-duckdb は "main_gold" のように target prefix を付けるため、
+# dbt は "main_gold" のように target prefix を付けるため、
 # 末尾セグメントで判定する（main_bronze / bronze どちらも弾く）。
 _BLOCKED_SCHEMA_LEAVES = {
     "information_schema", "pg_catalog", "duckdb_internal",

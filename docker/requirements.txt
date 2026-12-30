@@ -1,6 +1,6 @@
 # データ変換
-dbt-core==1.9.4
-dbt-duckdb==1.9.4
+# dbt v2 (Apache 2.0 配布)。DuckDB アダプタは同梱なので dbt-duckdb は入れない
+dbt-oss==2.0.15
 duckdb==1.4.1
 
 # MCP サーバー

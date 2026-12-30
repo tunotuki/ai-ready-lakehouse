@@ -26,7 +26,6 @@ import argparse
 import hashlib
 import json
 import os
-import re
 import subprocess
 import sys
 import time
@@ -42,7 +41,22 @@ EVALS_DIR = os.path.dirname(os.path.abspath(__file__))
 DBT_DIR = os.environ.get("DBT_PROJECT_DIR", "/workspace/dbt")
 DEFAULT_MAX_SECONDS = 120.0
 
-_DONE = re.compile(r"Done\. PASS=(\d+) WARN=(\d+) ERROR=(\d+) SKIP=(\d+)(?: NO-OP=\d+)? TOTAL=(\d+)")
+RUN_RESULTS = os.path.join(DBT_DIR, "target", "run_results.json")
+_STATUS = {"success": "pass", "pass": "pass", "warn": "warn", "error": "error", "fail": "error",
+           "runtime error": "error", "skipped": "skip"}
+
+
+def read_summary() -> dict[str, int] | None:
+    """run_results.json の件数。ログの文言は dbt の版で変わるので読まない。"""
+    try:
+        with open(RUN_RESULTS, encoding="utf-8") as f:
+            results = json.load(f)["results"]
+    except (OSError, ValueError, KeyError):
+        return None
+    out = {"pass": 0, "warn": 0, "error": 0, "skip": 0, "total": len(results)}
+    for r in results:
+        out[_STATUS.get(r["status"], "error")] += 1  # 知らない状態は失敗として扱う
+    return out
 
 
 def catalog_fingerprint() -> dict[str, Any]:
@@ -64,13 +78,14 @@ def snapshot() -> dict[str, Any]:
 
 def run_dbt() -> dict[str, Any]:
     os.makedirs("/workspace/warehouse/agent", exist_ok=True)
+    if os.path.exists(RUN_RESULTS):
+        os.remove(RUN_RESULTS)  # 前回の結果を読まないため
     started = time.monotonic()
     proc = subprocess.run(
         ["dbt", "build", "--target", "dev"], cwd=DBT_DIR, capture_output=True, text=True, check=False
     )
     seconds = round(time.monotonic() - started, 2)
-    m = _DONE.search(proc.stdout)
-    summary = dict(zip(("pass", "warn", "error", "skip", "total"), map(int, m.groups()))) if m else None
+    summary = read_summary()
     out = {"returncode": proc.returncode, "seconds": seconds, "summary": summary}
     if proc.returncode != 0 or summary is None:
         out["tail"] = (proc.stdout + proc.stderr).splitlines()[-15:]
@@ -85,7 +100,7 @@ def evaluate(runs: list[dict[str, Any]], max_seconds: float) -> list[str]:
             problems.append(f"{i} 回目: dbt build の終了コード {r['dbt']['returncode']}")
         s = r["dbt"]["summary"]
         if s is None:
-            problems.append(f"{i} 回目: dbt build の結果行（Done. PASS=...）が無い")
+            problems.append(f"{i} 回目: run_results.json を読めない")
         elif s["error"]:
             problems.append(f"{i} 回目: dbt build ERROR={s['error']}")
         if r["dbt"]["seconds"] > max_seconds:
