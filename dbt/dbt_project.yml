@@ -9,10 +9,13 @@ seed-paths: ["seeds"]
 macro-paths: ["macros"]
 test-paths: ["tests"]
 
-target-path: "target"
 clean-targets:
   - "target"
   - "dbt_packages"
+
+# generic test の引数は arguments の下に書く（dbt v2 の書き方。v1.10.5 以降もこのフラグで同じ書き方になる）
+flags:
+  require_generic_test_arguments_property: true
 
 vars:
   # L5: どの sensitivity が付いていても射影に載せない列名（v2 設計 §4.2）。

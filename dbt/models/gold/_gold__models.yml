@@ -52,30 +52,31 @@ models:
         freshness_sla_hours: 2
     columns:
       - name: order_id
-        meta: {sensitivity: public}
+        config: {meta: {sensitivity: public}}
         description: "注文の一意識別子。主キー。"
         tests: [unique, not_null]
 
       - name: customer_id
-        meta: {sensitivity: public}
+        config: {meta: {sensitivity: public}}
         description: "注文した顧客の識別子。dim_customers.customer_id への外部キー。"
         tests:
           - not_null
           - relationships:
-              to: ref('dim_customers')
-              field: customer_id
+              arguments:
+                to: ref('dim_customers')
+                field: customer_id
 
       - name: order_date
-        meta: {sensitivity: public}
+        config: {meta: {sensitivity: public}}
         description: "注文が行われた日付（日単位、JST）。時刻が必要な場合は created_at を使う。"
         tests: [not_null]
 
       - name: created_at
-        meta: {sensitivity: public}
+        config: {meta: {sensitivity: public}}
         description: "注文が作成された日時（タイムスタンプ、JST）。"
 
       - name: status
-        meta: {sensitivity: public}
+        config: {meta: {sensitivity: public}}
         description: >
           注文の現在状態。取りうる値は以下の5つ:
             pending   = 決済待ち（未確定）
@@ -86,10 +87,11 @@ models:
         tests:
           - not_null
           - accepted_values:
-              values: ['pending', 'confirmed', 'shipped', 'delivered', 'cancelled']
+              arguments:
+                values: ['pending', 'confirmed', 'shipped', 'delivered', 'cancelled']
 
       - name: channel
-        meta: {sensitivity: public}
+        config: {meta: {sensitivity: public}}
         description: >
           注文の経路。取りうる値:
             web        = PCブラウザ経由
@@ -97,15 +99,16 @@ models:
             phone      = 電話注文（オペレーター入力）
         tests:
           - accepted_values:
-              values: ['web', 'mobile_app', 'phone']
+              arguments:
+                values: ['web', 'mobile_app', 'phone']
 
       - name: subtotal_amount_jpy
-        meta: {sensitivity: public}
+        config: {meta: {sensitivity: public}}
         description: "商品代金の小計（日本円、税込）。値引き前・送料別。"
         tests: [not_null]
 
       - name: discount_amount_jpy
-        meta: {sensitivity: public}
+        config: {meta: {sensitivity: public}}
         description: >
           適用された値引き額（日本円）。
           注意: 2024年3月1日より前の注文では、実際の値引きの有無に関わらず常に 0 が入る
@@ -113,12 +116,12 @@ models:
         tests: [not_null]
 
       - name: shipping_fee_jpy
-        meta: {sensitivity: public}
+        config: {meta: {sensitivity: public}}
         description: "送料（日本円）。小計10,000円以上で0円、未満で800円。"
         tests: [not_null]
 
       - name: total_amount_jpy
-        meta: {sensitivity: public}
+        config: {meta: {sensitivity: public}}
         description: >
           顧客が実際に支払った合計金額（日本円、税込）。
           計算式: subtotal_amount_jpy - discount_amount_jpy + shipping_fee_jpy。
@@ -126,44 +129,44 @@ models:
         tests: [not_null]
 
       - name: is_cancelled
-        meta: {sensitivity: public}
+        config: {meta: {sensitivity: public}}
         description: >
           キャンセル済みかどうか（true = キャンセル済み）。
           売上を集計する際は、必ず is_cancelled = false でフィルタすること。
         tests: [not_null]
 
       - name: is_delivered
-        meta: {sensitivity: public}
+        config: {meta: {sensitivity: public}}
         description: "配達完了しているかどうか（true = 配達完了）。"
 
       - name: is_fulfilled
-        meta: {sensitivity: public}
+        config: {meta: {sensitivity: public}}
         description: >
           注文が有効に処理されたかどうか（true = confirmed / shipped / delivered のいずれか）。
           pending と cancelled は false。
 
       - name: is_pre_migration
-        meta: {sensitivity: public}
+        config: {meta: {sensitivity: public}}
         description: >
           2024年3月1日より前の、旧システムからの移行データかどうか。
           true の場合 discount_amount_jpy が信頼できない。値引き分析では除外すること。
 
       - name: returned_amount_jpy
-        meta: {sensitivity: public}
+        config: {meta: {sensitivity: public}}
         description: >
           返品された金額（日本円）。返品がない場合は 0。
           この額は total_amount_jpy から差し引かれていないことに注意。
 
       - name: is_returned
-        meta: {sensitivity: public}
+        config: {meta: {sensitivity: public}}
         description: "返品が発生したかどうか（true = 返品あり）。"
 
       - name: item_count
-        meta: {sensitivity: public}
+        config: {meta: {sensitivity: public}}
         description: "この注文に含まれる商品の合計個数（数量の合計。商品種類数ではない）。"
 
       - name: distinct_product_count
-        meta: {sensitivity: public}
+        config: {meta: {sensitivity: public}}
         description: "この注文に含まれる商品の種類数（同じ商品を複数買っても1と数える）。"
 
   # --------------------------------------------------------------------------
@@ -188,54 +191,54 @@ models:
         freshness_sla_hours: 26
     columns:
       - name: customer_id
-        meta: {sensitivity: public}
+        config: {meta: {sensitivity: public}}
         description: "顧客の一意識別子。主キー。"
         tests: [unique, not_null]
 
       - name: customer_name
-        meta: {sensitivity: pii}
+        config: {meta: {sensitivity: pii}}
         description: "顧客の氏名。【個人情報】外部共有時はマスクすること。"
 
       - name: email
-        meta: {sensitivity: pii}
+        config: {meta: {sensitivity: pii}}
         description: "顧客のメールアドレス。【個人情報】外部共有時はマスクすること。"
 
       - name: prefecture
-        meta: {sensitivity: public}
+        config: {meta: {sensitivity: public}}
         description: "顧客の居住都道府県（日本語表記、例: 東京都、神奈川県）。"
 
       - name: signup_date
-        meta: {sensitivity: public}
+        config: {meta: {sensitivity: public}}
         description: "会員登録日（日付）。"
         tests: [not_null]
 
       - name: is_active
-        meta: {sensitivity: public}
+        config: {meta: {sensitivity: public}}
         description: >
           現在有効な顧客かどうか（true = 有効、false = 退会済み）。
           アクティブ顧客数を数える際はこのフラグでフィルタすること。
         tests: [not_null]
 
       - name: deleted_at
-        meta: {sensitivity: public}
+        config: {meta: {sensitivity: public}}
         description: "退会日時。有効な顧客の場合は NULL。"
 
       - name: lifetime_order_count
-        meta: {sensitivity: public}
+        config: {meta: {sensitivity: public}}
         description: "累計注文回数（キャンセル除く）。未購入の顧客は 0。"
 
       - name: lifetime_spent_jpy
-        meta: {sensitivity: public}
+        config: {meta: {sensitivity: public}}
         description: >
           累計購入金額（日本円、キャンセル除く、返品は差し引いていない）。
           未購入の顧客は 0。
 
       - name: first_order_date
-        meta: {sensitivity: public}
+        config: {meta: {sensitivity: public}}
         description: "初回注文日。未購入の顧客は NULL。"
 
       - name: last_order_date
-        meta: {sensitivity: public}
+        config: {meta: {sensitivity: public}}
         description: "最終注文日。未購入の顧客は NULL。"
 
   # --------------------------------------------------------------------------
@@ -255,16 +258,16 @@ models:
         freshness_sla_hours: 26
     columns:
       - name: product_id
-        meta: {sensitivity: public}
+        config: {meta: {sensitivity: public}}
         description: "商品の一意識別子。主キー。"
         tests: [unique, not_null]
 
       - name: product_name
-        meta: {sensitivity: public}
+        config: {meta: {sensitivity: public}}
         description: "商品名。"
 
       - name: category
-        meta: {sensitivity: public}
+        config: {meta: {sensitivity: public}}
         description: >
           商品カテゴリ。取りうる値:
             electronics = 家電・電子機器
@@ -274,15 +277,16 @@ models:
             furniture   = 家具
         tests:
           - accepted_values:
-              values: ['electronics', 'books', 'apparel', 'food', 'furniture']
+              arguments:
+                values: ['electronics', 'books', 'apparel', 'food', 'furniture']
 
       - name: unit_price_jpy
-        meta: {sensitivity: public}
+        config: {meta: {sensitivity: public}}
         description: "商品の単価（日本円、税込）。注文時点の価格は fct_order_items を参照。"
         tests: [not_null]
 
       - name: is_discontinued
-        meta: {sensitivity: public}
+        config: {meta: {sensitivity: public}}
         description: "販売終了しているかどうか（true = 販売終了）。"
 
   # --------------------------------------------------------------------------
@@ -307,51 +311,53 @@ models:
         freshness_sla_hours: 2
     columns:
       - name: order_item_id
-        meta: {sensitivity: public}
+        config: {meta: {sensitivity: public}}
         description: "注文明細の一意識別子。主キー。"
         tests: [unique, not_null]
 
       - name: order_id
-        meta: {sensitivity: public}
+        config: {meta: {sensitivity: public}}
         description: "所属する注文の識別子。fct_orders.order_id への外部キー。"
         tests:
           - not_null
           - relationships:
-              to: ref('fct_orders')
-              field: order_id
+              arguments:
+                to: ref('fct_orders')
+                field: order_id
 
       - name: product_id
-        meta: {sensitivity: public}
+        config: {meta: {sensitivity: public}}
         description: "注文された商品の識別子。dim_products.product_id への外部キー。"
         tests:
           - not_null
           - relationships:
-              to: ref('dim_products')
-              field: product_id
+              arguments:
+                to: ref('dim_products')
+                field: product_id
 
       - name: customer_id
-        meta: {sensitivity: public}
+        config: {meta: {sensitivity: public}}
         description: "注文した顧客の識別子。dim_customers.customer_id への外部キー。"
 
       - name: order_date
-        meta: {sensitivity: public}
+        config: {meta: {sensitivity: public}}
         description: "注文が行われた日付（fct_orders から複製）。"
 
       - name: is_cancelled
-        meta: {sensitivity: public}
+        config: {meta: {sensitivity: public}}
         description: "所属する注文がキャンセルされたかどうか。集計時は false でフィルタすること。"
 
       - name: quantity
-        meta: {sensitivity: public}
+        config: {meta: {sensitivity: public}}
         description: "注文された個数。"
         tests: [not_null]
 
       - name: unit_price_jpy
-        meta: {sensitivity: public}
+        config: {meta: {sensitivity: public}}
         description: "注文時点の商品単価（日本円、税込）。"
         tests: [not_null]
 
       - name: line_amount_jpy
-        meta: {sensitivity: public}
+        config: {meta: {sensitivity: public}}
         description: "この明細行の金額（日本円）。計算式: unit_price_jpy × quantity。"
         tests: [not_null]

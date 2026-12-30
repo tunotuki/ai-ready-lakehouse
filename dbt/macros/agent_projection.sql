@@ -1,7 +1,7 @@
 {#-
   L5: エージェント向け射影の生成（v2 設計 §4.2）
 
-  gold の列に付けた `meta.sensitivity`（public / restricted / pii）から、
+  gold の列に付けた `config.meta.sensitivity`（public / restricted / pii）から、
   `public` の列だけを選ぶ SELECT を機械的に組み立てる。
 
   - 未指定・不明な値は `restricted` として扱う（安全側。指定漏れで漏れない）

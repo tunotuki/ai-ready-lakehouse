@@ -97,7 +97,7 @@ lake.duckdb   bronze / silver / gold（全列）。dbt が読み書き。分析�
 agent.duckdb  agent_gold のみ。dbt が gold から生成する「エージェント向け射影」。機微列を持たない
 ```
 
-1. **列単位の機微指定**: `_gold__models.yml` の各列に `meta: {sensitivity: public | restricted | pii}` を持たせる（表の `contains_pii` は列の最大値から導出し、手書きをやめる）。未指定の列は `restricted`（安全側。指定漏れで漏れない）。
+1. **列単位の機微指定**: `_gold__models.yml` の各列に `config: {meta: {sensitivity: public | restricted | pii}}` を持たせる（表の `contains_pii` は列の最大値から導出し、手書きをやめる）。未指定の列は `restricted`（安全側。指定漏れで漏れない）。
 2. **射影の生成**: dbt のマクロで `sensitivity != public` の列を除外した `agent_gold.<table>` を `agent.duckdb` に物理テーブルとして出力する。ビュー案は採らない（§4.4）。マスクしたい列（例: `email` の末尾 2 文字）が要る場合は、マクロで「ハッシュ化した値を別名で出す」を明示指定した列だけ許す。
 3. **射影の検査（dbt test）**: `agent_gold` のどの列も `sensitivity=public` 由来であること、`customer_name` / `email` が存在しないこと。
 4. **プロセスの分離**: `docker-compose.yml` の `mcp` サービスは `agent.duckdb` だけをマウントする（`lake.duckdb` を渡さない）。`dbt` サービスは両方。
