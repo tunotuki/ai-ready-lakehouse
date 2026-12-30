@@ -295,7 +295,7 @@ warehouse/lake.duckdb         bronze / silver / gold（全列）。dbt だけが
 warehouse/agent/agent.duckdb  agent_gold.<表>。gold の sensitivity=public の列だけ（dbt が生成）
 ```
 
-- `dbt/models/gold/_gold__models.yml` の**全列**に `meta: {sensitivity: public | restricted | pii}` を書く。
+- `dbt/models/gold/_gold__models.yml` の**全列**に `config: {meta: {sensitivity: public | restricted | pii}}` を書く。
   未指定・不明な値は `restricted`（安全側）。表の `contains_pii` は手書きせず、カタログが列から導出する。
 - `dbt/macros/agent_projection.sql` が `public` の列だけを選ぶ SELECT を組み、`dbt/models/agent/` が
   `agent.duckdb` の `agent_gold` に物理テーブルとして出す（ビューにしない。ベーステーブルが同じファイルに
@@ -532,7 +532,7 @@ evalはこれらを検出できることを確認している。
 - **再生成の閾値 120 秒は、この規模の実測（`dbt build` 1 回 約 14〜22 秒、Docker Desktop on Windows）から余裕を持たせて置いた値。**
   データ量や環境が変われば `--max-seconds` で変える。冪等性は agent.duckdb の内容とカタログの戻り値のハッシュで見ている（lake.duckdb 全体は見ない）。
 - **mcp 1.19.0 は pydantic の内部関数に依存するため、`docker/requirements.txt` で `pydantic==2.12.5` に固定している（Issue #9）。** 未固定だと新規ビルドで 2.14 が入り `import mcp` が失敗した。eval ランナーは `mcp` を import しないので、検出は `lint_mcp_stdio_smoke` が担う。mcp を上げるときは、このケースが通ることを確かめてから pydantic の固定も見直す。
-- スキーマ名が `main_gold` になるのは dbt-duckdb の仕様。他アダプタでは変わる。
+- スキーマ名が `main_gold` になるのは dbt の既定（`<target.schema>_<custom>`）で、DuckDB の既定スキーマが `main` だから。
   射影の `agent_gold` は `dbt/macros/generate_schema_name.sql` で接頭辞を外している。
 - **L5 の境界はコンテナのマウントに依存する。** DuckDB にロールが無いため、ファイルを渡さないことで強制している。
   `shell` サービス（開発・eval 用）には `lake.duckdb` も見える。エージェントとして動くのは `mcp` / `mcp-analyst` サービスだけ。
@@ -559,15 +559,8 @@ evalはこれらを検出できることを確認している。
 
 ## CI
 
-`.ci-template/github-actions-ci.yml` に GitHub Actions の設定を置いてある。
-`.github/workflows/ci.yml` にコピーすれば有効になる（push には `workflow` スコープが必要）。
-
-```bash
-mkdir -p .github/workflows
-cp .ci-template/github-actions-ci.yml .github/workflows/ci.yml
-```
-
-PR ごとに dbt ビルド + eval が走り、結果が artifact として残る。
+`.github/workflows/ci.yml` が、PR ごとと main への push ごとに GitHub ホストランナーで動く。
+内容はクイックスタートと同じで、docker compose 経由で `dbt build`、`evals.run --suite all`、`evals.regen` を通す。
 **スキーマ変更はモデル変更と同等に破壊的**なので、dbt モデルを触ったら必ず eval を回すこと。
 
 ---

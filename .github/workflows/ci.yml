@@ -1,0 +1,40 @@
+# README のクイックスタートと同じ手順を docker compose で通す。
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ci:
+    # public リポジトリなので GitHub ホストランナーだけを使う（自前ランナーで外部の PR を動かさない）
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build image
+        run: docker compose build shell
+
+      - name: Versions
+        run: docker compose run --rm -T shell bash -c "dbt --version && pip list"
+
+      - name: Generate seed data
+        run: docker compose run --rm -T shell python scripts/generate_seed_data.py
+
+      - name: dbt build
+        run: docker compose run --rm -T dbt
+
+      - name: Evals (core + E1-E5)
+        run: docker compose run --rm -T shell python -m evals.run --suite all
+
+      - name: Regenerate twice and compare fingerprints
+        run: docker compose run --rm -T shell python -m evals.regen
